@@ -16,14 +16,16 @@ python3 hunterx.py -f ./downloaded-js/                     # local files, no req
 python3 hunterx.py -url URL -H "Cookie: session=..."       # logged in
 ```
 
-It downloads 30 files at once. If a program limits request rates, slow it down: `-t 2 --delay 0.5`.
+URLs without `http://` or `https://` are fetched over https.
+
+It downloads 10 files at once. If a program limits request rates, slow it down: `-t 2 --delay 0.5`.
 
 Run `python3 hunterx.py -h` for all options.
 
 ## Features
 
 - Endpoints: full URLs, paths, API routes and template strings (`/users/${id}` becomes `/users/{var}`)
-- Parameters from query strings and `URLSearchParams` / `FormData` calls
+- Parameters from query strings and `URLSearchParams` / `FormData` calls, including minified variable names
 - Known key formats, plus `apiKey = "..."` style values that look random
 - Line number for every result
 - Original source code recovered from source maps
@@ -42,3 +44,7 @@ Only use it on targets you are authorised to test.
 ## Credits
 
 The idea was inspired by [Rac-Js](https://github.com/0xRacco0n/Rac-Js) by Abdelrahman Ahmed. The code here was written independently.
+
+## License
+
+[MIT](LICENSE)

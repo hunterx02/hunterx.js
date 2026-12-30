@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_BYTES = 15 * 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 
@@ -52,11 +52,20 @@ PATH_CHARS = re.compile(r"[\w\-./~%:@+,;=&?#\[\]{}$()*!]+")
 FILE_ROUTE = re.compile(r"[\w-]+(?:/[\w.-]+)*\.(?:php|aspx?|jspx?|do|action|json|graphql|cgi)(?:\?.*)?", re.I)
 API_ROUTE = re.compile(r"(?:api|rest|graphql|v\d{1,2}|auth|oauth2?|admin|internal)/[\w\-./{}$?=&%]+", re.I)
 STATIC = re.compile(r"\.(?:png|jpe?g|gif|svg|ico|webp|css|woff2?|ttf|eot|mp[34]|webm)$", re.I)
-NOISE_HOSTS = {"www.w3.org", "w3.org", "schema.org", "reactjs.org", "react.dev", "fb.me"}
+NOISE_HOSTS = {"w3.org", "schema.org", "json-schema.org", "spec.openapis.org", "spdx.org", "reactjs.org", "react.dev",
+               "fb.me"}
+# Only the generic links are noise ("https://twitter.com/"). A named account stays: it may be unclaimed.
+SOCIAL_HOSTS = {"twitter.com", "x.com", "facebook.com", "instagram.com", "tiktok.com", "youtube.com", "linkedin.com",
+                "pinterest.com", "soundcloud.com"}
 INTERPOLATION = re.compile(r"\$\{[^{}]*\}")
 PARAM_CALL = re.compile(
-    r"""(?:searchParams|URLSearchParams|params|formData|query)\w*(?:\([^()]*\))?\.(?:get|set|append|has)\(\s*["'`]([\w.\[\]-]{1,60})["'`]""",
+    r"""(?:searchParams|URLSearchParams|params|formData|query)\w*(?:\([^()]*\))?\.(?:getAll|get|set|append|has|delete)\(\s*["'`]([\w.\[\]-]{1,60})["'`]""",
     re.I)
+# Minified code renames these variables (p=new URLSearchParams(x);p.get("next")), so follow the
+# variable for a short distance. Names are reused across functions, hence the limit.
+PARAM_VAR = re.compile(
+    r"""(?<![\w$.])([\w$]{1,40})\s*=\s*(?:new\s+(?:\w{1,20}\.)?(?:URLSearchParams|FormData)\b|new\s+URL\([^()]{0,200}\)\.searchParams\b|[\w$.]{1,80}\.searchParams\b)""")
+PARAM_VAR_REACH = 2000
 SOURCE_MAP = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
 
 
@@ -71,7 +80,8 @@ def is_random(value: str) -> bool:
 
 def classify(raw: str) -> str | None:
     """Return a cleaned endpoint, or None when the string is not one."""
-    value = INTERPOLATION.sub("{var}", raw.replace("\\/", "/")).strip()
+    # A nested template leaves an unfinished "${...": keep the part before it.
+    value = INTERPOLATION.sub("{var}", raw.replace("\\/", "/")).partition("${")[0].strip()
     path = re.split(r"[?#]", value, maxsplit=1)[0]
     if not PATH_CHARS.fullmatch(value) or STATIC.search(path):
         return None
@@ -80,7 +90,10 @@ def classify(raw: str) -> str | None:
             host = urlsplit(value).hostname or ""
         except ValueError:
             return None
-        return value if ("." in host or host == "localhost") and host not in NOISE_HOSTS else None
+        site = host.removeprefix("www.")
+        if site in NOISE_HOSTS or (site in SOCIAL_HOSTS and "?" not in value and value.endswith((site, "/", "@"))):
+            return None
+        return value if "." in host or host == "localhost" else None
     if value.startswith(("/", "./", "../", "{var}/")):
         # The rest are fragments of code between two strings, such as '/},{begin:/'.
         ok = re.match(r"(?:\.{0,2}|\{var\})/[\w{:@~%.\[-]", path) and re.search(r"[A-Za-z]", path.replace("{var}", ""))
@@ -110,6 +123,11 @@ def analyse(text: str) -> dict:
                 params.setdefault(name, line(m.start()))
     for m in PARAM_CALL.finditer(text):
         params.setdefault(m.group(1), line(m.start()))
+    for m in PARAM_VAR.finditer(text):
+        call = re.compile(r"""(?<![\w$.])%s\.(?:getAll|get|set|append|has|delete)\(\s*["'`]([\w.\[\]-]{1,60})["'`]"""
+                          % re.escape(m.group(1)))
+        for c in call.finditer(text, m.end(), m.end() + PARAM_VAR_REACH):
+            params.setdefault(c.group(1), line(c.start()))
     for kind, rx in SECRETS.items():
         for m in rx.finditer(text):
             secrets.setdefault(m.group(0), (kind, line(m.start())))
@@ -176,6 +194,11 @@ class Client:
                     raise
                 url = urljoin(url, location)
         raise ValueError("too many redirects")
+
+
+def with_scheme(url: str) -> str:
+    """target.com/app.js -> https://target.com/app.js"""
+    return url if re.match(r"[a-z][a-z0-9+.-]*://", url, re.I) else "https://" + url.lstrip("/")
 
 
 def origin(url: str) -> str:
@@ -298,7 +321,7 @@ def main(argv=None) -> int:
     p.add_argument("-f", "--local", dest="file", action="append", default=[], help="a local JS file or folder")
     p.add_argument("-o", "-out", "--output", help="save results (.json for JSON, otherwise text)")
     p.add_argument("-H", "--header", action="append", default=[], type=parse_header, help="extra header, e.g. 'Cookie: a=b'")
-    p.add_argument("-t", "--threads", type=int, default=30, help="parallel downloads (default 30)")
+    p.add_argument("-t", "--threads", type=int, default=10, help="parallel downloads (default 10)")
     p.add_argument("--delay", type=float, default=0, help="seconds between requests, for programs with a rate limit")
     p.add_argument("--timeout", type=float, default=15)
     p.add_argument("--allow-host", action="append", default=[], help="also scan scripts on this host (with -p)")
@@ -327,7 +350,8 @@ def main(argv=None) -> int:
         p.error("give at least one of -u, -l, -p or -f")
 
     client = Client(dict(a.header), a.timeout, max(a.delay, 0), a.insecure)
-    for page in a.page:
+    urls = [with_scheme(u) for u in urls]
+    for page in map(with_scheme, a.page):
         try:
             found, inline = page_scripts(client, page, set(a.allow_host))
             urls += found

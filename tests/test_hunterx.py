@@ -43,6 +43,41 @@ def test_params():
     assert set(values(js, "params")) == {"q", "page", "redirect", "ref"}
 
 
+@pytest.mark.parametrize("js,expected", [
+    ('var p=new URLSearchParams(location.search);p.get("next")', ["next"]),
+    ('const t=new URL(l).searchParams;t.getAll("ids")', ["ids"]),
+    ('e=u.searchParams,n=1;e.set("ref",n)', ["ref"]),
+    ('let $f=new FormData;$f.append("avatar",x)', ["avatar"]),
+    ('var m=new Map;m.get("cacheKey")', []),
+    ('var p=new URLSearchParams(q);xp.get("other");o.p.get("other")', []),
+    ('var p=new URLSearchParams(q);' + ";" * 3000 + 'p.get("far")', []),
+])
+def test_params_in_minified_code(js, expected):
+    assert values(js, "params") == expected
+
+
+@pytest.mark.parametrize("url,kept", [
+    ("https://twitter.com/", False), ("https://www.facebook.com", False), ("https://www.tiktok.com/@", False),
+    ("https://json-schema.org/draft/2020-12/schema", False),
+    ("https://twitter.com/acme", True), ("https://www.facebook.com/dialog/oauth/?client_id=1", True),
+    ("https://notx.com/", True),
+])
+def test_generic_links(url, kept):
+    assert values(f'"{url}"', "endpoints") == ([url] if kept else [])
+
+
+def test_nested_template():
+    assert values('`${b}/files/${id}${r?`?${r}`:""}`', "endpoints") == ["{var}/files/{var}"]
+
+
+@pytest.mark.parametrize("given,expected", [
+    ("target.com/app.js", "https://target.com/app.js"), ("//cdn.target.com/a.js", "https://cdn.target.com/a.js"),
+    ("localhost:8000/a.js", "https://localhost:8000/a.js"), ("http://target.com/a.js", "http://target.com/a.js"),
+])
+def test_with_scheme(given, expected):
+    assert hunterx.with_scheme(given) == expected
+
+
 def test_secrets():
     found = hunterx.analyse(f'\n\nvar k="{AWS}"; var apiKey = "a8F3kq92LmZx01Pv"; password: "Enter password"')["secrets"]
     assert [(s["value"], s["line"]) for s in found] == [(AWS, 3), ("a8F3kq92LmZx01Pv", 3)]

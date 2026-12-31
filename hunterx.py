@@ -6,6 +6,7 @@ Only test targets you are authorised to test.
 import argparse
 import base64
 import bisect
+import itertools
 import json
 import math
 import os
@@ -23,7 +24,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 MAX_BYTES = 15 * 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 RETRY = {429, 502, 503, 504}
@@ -319,7 +320,7 @@ HTTP_CALL = re.compile(r"""(?:\.(%s)|\b(fetch))\(\s*(?:[\w$][\w$.]{0,80}\s*\+\s*
 XHR_OPEN = re.compile(r"""\.open\(\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]\s*,\s*(?:[\w$][\w$.]{0,80}\s*\+\s*){0,3}(["'`])([^"'`\\\s]{1,300})\2""", re.I)
 URL_KEY = re.compile(r"""\burl\s*:\s*(?:[\w$][\w$.]{0,80}\s*\+\s*){0,3}(["'`])((?:\$\{[^{}\n]{0,200}\}|[^"'`\\\s]){1,300})\1""")
 METHOD_KEY = re.compile(r"""\b(?:method|type)\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]""", re.I)
-OPENAPI_CALL = re.compile(r"""([\w$]+)\.PATH,\s*["'](\w+)["']\)""")  # ng-openapi-gen
+OPENAPI_CALL = re.compile(r"""(?<![\w$])([\w$]{1,40})\.PATH,\s*["'](\w+)["']\)""")  # ng-openapi-gen
 SINKS = {
     "HTML written from a variable": r"""\.(?:inner|outer)HTML\s*\+?=(?!=)\s*(?!["'`][^"'`]{0,300}["'`]\s*[;,)}])""",
     "insertAdjacentHTML": r"\.insertAdjacentHTML\(",
@@ -337,6 +338,47 @@ ROLE = re.compile(r"""["'`](ROLE_[A-Z][A-Z0-9_]+|[A-Z][A-Z0-9_]*_ADMIN(?:_[A-Z]+
 STORAGE = re.compile(r"""\b(local|session)Storage\.(set|get)Item\(\s*["'`]([\w.:@-]{1,80})["'`]""")
 CHUNK_ID = re.compile(r"(?<![\w$.])[\w$]{1,3}\.e\((\d{1,6})\)")
 CHUNK_MAP = re.compile(r"""\{((?:["']?[\w-]+["']?:["'][\w.-]+["'],?){1,2000})\}\[\w+\]\s*\+\s*["']([\w.-]*\.js)["']""")
+CHUNK_PREFIX = re.compile(r"""(?:return|=>)\s*["']((?:[\w.-]+/)+)["']\s*\+""")
+LAZY_IMPORT = re.compile(r"""\bimport\(\s*["'`](\.{1,2}/[\w./-]+\.m?js)["'`]""")
+MAX_FOLLOWED = 300
+# Text found beside risky-looking code inside well-known libraries
+LIBRARY = re.compile(
+    r"""silentRefresh|sessionCheck|ngx-oauth2-oidc|inertDocument|ngItemLabel|htmlPrefilter|\.cleanData\(|_maybeSanitize|"""
+    r"""elementInTemplate|MessageChannel|eval\("require"\)|__tcfapi|checkOrigin=|importScripts|sizzle|createHTMLDocument|"""
+    r"""namespaceURI|openUri=""", re.I)
+
+# What to look at first. Every rule reads the request list only: these are leads, not findings.
+ID_PART = re.compile(r"\{[^}]*\}|/:\w+")
+LEADS = [
+    ("Password reset and account access",
+     "Use two accounts of your own. Is the token tied to its user, used once, and does it expire?",
+     lambda e: re.search(r"passw|forgot|reset|\botp\b|mfa|2fa|activate-|invit|validate-?token|verify", e["path"], re.I)),
+    ("Changing users, roles or settings",
+     "With a low-privilege account of your own: is it refused? Can you change your own role or organisation?",
+     lambda e: e["method"] != "GET" and re.search(
+         r"/(?:users?|members?|roles?|permissions?|organi[sz]ations?|propert(?:y|ies)|config\w*|settings?|admin)\b", e["path"], re.I)),
+    ("The server may connect somewhere (SSRF)",
+     "Can you choose the address? Check that the program allows this test, and use a server of your own.",
+     lambda e: re.search(r"webhook|proxy|/s?ftp\b|smtp|ldap|/ping\b|fetch-?url|import-?url", e["path"], re.I)
+     or any(re.fullmatch(r"(?:\w*_)?(?:url|uri|host|hostname|webhook|endpoint)", p, re.I) for p in e["params"])),
+    ("File upload and import",
+     "Are the type, size and content checked? Try XML and SVG files, and names with ../",
+     lambda e: e["method"] in ("POST", "PUT", "PATCH") and re.search(r"upload|import|attachment|avatar|/files?\b|pdf-template", e["path"], re.I)),
+    ("Exports and bulk downloads",
+     "Does the export hold only your own data? Mix in one id from your second account.",
+     lambda e: e["method"] == "GET" and re.search(r"export|download|excel|\bcsv\b|/pdfs\b|/zip\b", e["path"], re.I)),
+    ("Someone else's data (IDOR)",
+     "Open each one with the id of an item from your second account, in another organisation if there is one.",
+     lambda e: e["method"] == "GET" and ID_PART.search(e["path"]) and not re.match(r"\.{1,2}/", e["path"])),
+    ("GET requests that seem to change something",
+     "If the site logs in with cookies, check for CSRF.",
+     lambda e: e["method"] == "GET" and re.search(
+         r"[/-](?:delete|remove|enable|disable|lock|unlock|send|approve|cancel|activate|deactivate|logout)(?:[/-]|$)", e["path"], re.I)),
+    ("Internal and admin areas",
+     "Open them logged out, then with a normal account.",
+     lambda e: re.search(r"/(?:admin\w*|internal|debug|actuator|swagger|api-docs|graphql|metrics|console)\b", e["path"], re.I)),
+]
+VALUABLE = re.compile(r"user|account|attachment|file|invoice|payment|contract|order|address|customer|message|sftp|profile|patient", re.I)
 CHUNK_NAME = re.compile(r"""\b(\d{1,6})\s*===?\s*\w+\s*\?\s*["']([\w-]+)["']""")
 
 
@@ -367,6 +409,21 @@ def analyse_deep(text: str) -> dict:
             query = [n for n, _ in parse_qsl(path.partition("?")[2], keep_blank_values=True)]
             entry["params"] += [n for n in dict.fromkeys(query + names) if n not in entry["params"] and n != "{var}"]
 
+    def names_from_variable(pos: int) -> list[str]:
+        """f=new FormData;f.append("a",1);post(url,f) and p={a:1};post(url,p)"""
+        arg = re.compile(r"\s*,\s*([\w$]{1,40})\s*[,)]").match(text, pos)
+        if not arg:
+            return []
+        name, start = r"(?<![\w$.])" + re.escape(arg.group(1)), max(0, pos - 2000)
+        before = text[start:pos]
+        made = list(re.finditer(name + r"\s*=\s*(?:(new\s+(?:FormData|URLSearchParams)\b)|(?=\{))", before))
+        if not made:
+            return []
+        if made[-1].group(1):
+            used = re.compile(name + r"""\.(?:append|set)\(\s*["'`]([\w.\[\]-]{1,60})["'`]""")
+            return [m.group(1) for m in used.finditer(before, made[-1].end())]
+        return keys_at(start + made[-1].end())[0]
+
     for m in HTTP_CALL.finditer(text):
         raw, stop = join_pieces(text, m.group(4), m.end())
         method, names = m.group(1) or "get", []
@@ -382,6 +439,8 @@ def analyse_deep(text: str) -> dict:
                 names = keys_at(after.end() + inner.end())[0]
             elif m.group(1) == "get" and not GET_CONFIG & set(keys):
                 names = keys
+        elif m.group(1) in ("post", "put", "patch"):
+            names = names_from_variable(stop)
         add(method, raw, m.start(), names)
     for m in XHR_OPEN.finditer(text):
         add(m.group(1), join_pieces(text, m.group(3), m.end())[0], m.start(), [])
@@ -392,7 +451,7 @@ def analyse_deep(text: str) -> dict:
         data = re.search(r"\b(?:data|params)\s*:\s*(?:JSON\.stringify\(\s*)?(?=\{)", near)
         add(found.group(1) if found else "get", raw, m.start(), keys_at(stop + data.end())[0] if data else [])
     path_of: dict[str, list[tuple[int, str]]] = {}
-    for m in re.finditer(r"""([\w$]+)\.PATH\s*=\s*["']([^"']{1,300})["']""", text):
+    for m in re.finditer(r"""(?<![\w$])([\w$]{1,40})\.PATH\s*=\s*["']([^"']{1,300})["']""", text):
         path_of.setdefault(m.group(1), []).append((m.start(), m.group(2)))
     for m in OPENAPI_CALL.finditer(text):
         path = next((p for at, p in path_of.get(m.group(1), []) if at > m.end()), None)  # set after the function
@@ -403,12 +462,13 @@ def analyse_deep(text: str) -> dict:
 
     notes = []
     for kind, rx in SINKS.items():
-        for m in rx.finditer(text):
+        for m in itertools.islice(rx.finditer(text), 500):
             label = kind
             if kind == "Message listener" and ".origin" not in text[m.start():m.start() + 600]:
                 label += " (no origin check seen nearby)"
             snippet = " ".join(text[max(0, m.start() - 60):m.end() + 80].split())
-            notes.append({"type": label, "value": snippet, **where(m.start())})
+            known = bool(LIBRARY.search(text[max(0, m.start() - 700):m.end() + 700]))
+            notes.append({"type": label, "value": snippet, "library": known, **where(m.start())})
     roles = {}
     for m in ROLE.finditer(text):
         roles.setdefault(m.group(1), {"value": m.group(1), **where(m.start())})
@@ -417,12 +477,15 @@ def analyse_deep(text: str) -> dict:
         storage.setdefault(f"{m.group(1)}Storage: {m.group(3)}", {"value": f"{m.group(1)}Storage: {m.group(3)}", **where(m.start())})
     files = []
     for m in CHUNK_MAP.finditer(text):
-        names = dict(CHUNK_NAME.findall(text[max(0, m.start() - 3000):m.start()]))
+        before = text[max(0, m.start() - 3000):m.start()]
+        names = dict(CHUNK_NAME.findall(before))
+        folder = [p.group(1) for p in CHUNK_PREFIX.finditer(before)][-1:]
         for key, digest in re.findall(r"""["']?([\w-]+)["']?:["']([\w.-]+)["']""", m.group(1)):
-            files.append(f"{names.get(key, key)}.{digest}{m.group(2)}")
+            files.append(f"{folder[0] if folder else ''}{names.get(key, key)}.{digest}{m.group(2)}")
     return {"api": sorted(api.values(), key=lambda e: (e["path"], e["method"])), "review": notes,
             "roles": list(roles.values()), "storage": list(storage.values()),
-            "chunk_ids": sorted({int(x) for x in CHUNK_ID.findall(text)}), "chunk_files": list(dict.fromkeys(files))}
+            "chunk_ids": sorted({int(x) for x in CHUNK_ID.findall(text)}), "chunk_files": list(dict.fromkeys(files)),
+            "imports": list(dict.fromkeys(LAZY_IMPORT.findall(text)))}
 
 
 # --- network ------------------------------------------------------------------
@@ -559,7 +622,7 @@ class Scripts(HTMLParser):
 def scan_url(client: Client, url: str, source_maps: bool, analyse=extract) -> list[dict]:
     final, text = client.get(url)
     if re.match(r"\s*<(?:!doctype|html)", text, re.I):
-        note(f"{final} returned an HTML page, not JavaScript (login or error page?)")
+        return [{"source": final, "error": "this is an HTML page, not JavaScript (login or error page?)"}]
     results = [{"source": final, **analyse(text)}]
     refs = SOURCE_MAP.findall(text)
     if not source_maps or not refs:
@@ -648,10 +711,13 @@ def render_deep(deep: dict) -> list[str]:
         for e in deep["api"]:
             names = f"   [{', '.join(e['params'])}]" if e["params"] else ""
             out.append(f"    {e['method']:<6}  {printable(e['path'] + names)}")
-    if deep["review"]:
-        out.append(f"  worth reading by hand, not confirmed bugs ({len(deep['review'])})")
+    notes = [n for n in deep["review"] if not n["library"]]
+    hidden = len(deep["review"]) - len(notes)
+    if notes or hidden:
+        out.append(f"  worth reading by hand, not confirmed bugs ({len(notes)})"
+                   + (f"   + {hidden} in known libraries, only in -o results.json" if hidden else ""))
         groups: dict[str, list[dict]] = {}
-        for n in deep["review"]:
+        for n in notes:
             groups.setdefault(n["type"], []).append(n)
         for kind, items in groups.items():
             out.append(f"    {kind} ({len(items)})")
@@ -665,12 +731,64 @@ def render_deep(deep: dict) -> list[str]:
     return out
 
 
+def leads(results: list[dict]) -> str:
+    """The requests worth testing first, from every scanned file together."""
+    merged: dict[tuple[str, str], dict] = {}
+    for r in results:
+        for e in r.get("analysis", {}).get("api", []):
+            seen = merged.setdefault((e["method"], e["path"]), {**e, "params": []})
+            seen["params"] += [p for p in e["params"] if p not in seen["params"]]
+    out, number = [], 0
+    for title, how, rule in LEADS:
+        hits = [e for e in merged.values() if rule(e)]
+        if not hits:
+            continue
+
+        def takes_over(e):  # a reset token and a user id in one request
+            names = " ".join(e["params"]).lower()
+            return title.startswith("Password") and "token" in names and re.search(r"user|email|login|account", names)
+        hits.sort(key=lambda e: (not takes_over(e), not VALUABLE.search(e["path"]), e["path"]))
+        if "IDOR" in title:  # one request for each kind of item first
+            kinds: dict[str, int] = {}
+            for e in hits:
+                kind = ID_PART.split(e["path"])[0]
+                e["turn"] = kinds[kind] = kinds.get(kind, 0) + 1
+            hits.sort(key=lambda e: e["turn"])
+        number += 1
+        out += [f"\n  {number}. {title} ({len(hits)})", f"     {how}"]
+        for e in hits[:10]:
+            mark = "  <-- token and user id sent together: does the server check that they match?" if takes_over(e) else ""
+            names = f"   [{', '.join(e['params'][:8])}]" if e["params"] else ""
+            out.append(printable(f"       {e['method']:<6} {e['path']}{names}{mark}"))
+        if len(hits) > 10:
+            out.append(f"       ... {len(hits) - 10} more")
+    if not out:
+        return ""
+    return ("\n" + "=" * 70 + "\nWHERE TO START (leads from the code, not confirmed vulnerabilities)\n" + "=" * 70
+            + "\n".join(out)
+            + "\n\n  Only use your own accounts and data. Requests that delete, send or approve can affect real people.")
+
+
+def later_files(result: dict) -> list[str]:
+    """Addresses of the files that a scanned script loads later, on its own origin."""
+    source = result["source"].split(" ")[0]
+    deep, found = result.get("analysis"), []
+    if not deep or not origin(source).startswith("http"):
+        return []
+    here = urljoin(source, ".")
+    for f in deep["chunk_files"]:
+        folder = f.rpartition("/")[0]
+        found.append(urljoin(here, f.split("/")[-1] if folder and here.endswith(f"/{folder}/") else f))
+    found += [urljoin(source, f) for f in deep["imports"]]
+    return [u for u in found if origin(u) == origin(source)]
+
+
 def missing_files(results: list[dict]) -> str:
     """JS files that the scanned code loads later and that were not scanned."""
     deep = [r["analysis"] for r in results if "analysis" in r]
     files = dict.fromkeys(f for d in deep for f in d["chunk_files"])
     seen = " ".join(r["source"] for r in results)
-    left = [f for f in files if f not in seen]
+    left = [f for f in files if f.split("/")[-1] not in seen]
     if left:
         return f"\n[i] Loaded later by the site, not scanned yet ({len(left)}):\n" + "\n".join(f"    {printable(f)}" for f in left)
     ids = sorted({i for d in deep for i in d["chunk_ids"]})
@@ -730,7 +848,8 @@ def main(argv=None) -> int:
     p.add_argument("--timeout", type=positive, default=15)
     p.add_argument("--allow-host", action="append", default=[], help="also scan scripts on this host (with -p)")
     p.add_argument("-a", "--analyze", action="store_true",
-                   help="also show request methods, risky code, roles, storage and files not scanned yet")
+                   help="explain what to test first; also scans the files that the site loads later")
+    p.add_argument("--no-follow", action="store_true", help="with --analyze: do not download the files that scripts load later")
     p.add_argument("--source-maps", action="store_true", help="also read source maps on the same origin")
     p.add_argument("--show-secrets", action="store_true", help="print secrets in full instead of masked")
     p.add_argument("-k", "--insecure", action="store_true", help="do not verify TLS certificates")
@@ -788,20 +907,34 @@ def main(argv=None) -> int:
             return [{"source": url, "error": describe(e)}]
 
     pool, stopped = ThreadPoolExecutor(max(a.threads, 1)), False
+    follow = a.analyze and not a.no_follow
+    todo, seen, checked, followed = list(dict.fromkeys(urls)), set(urls), 0, 0
     try:
-        for done in as_completed([pool.submit(job, u) for u in dict.fromkeys(urls)]):
-            add(done.result())
+        while todo:
+            for done in as_completed([pool.submit(job, u) for u in todo]):
+                add(done.result())
+            todo = []
+            if follow:
+                for result in results[checked:]:
+                    todo += [u for u in later_files(result) if u not in seen and not seen.add(u)]
+                checked = len(results)
+                todo = todo[:max(0, MAX_FOLLOWED - followed)]
+                followed += len(todo)
+                if todo:
+                    note(f"found {len(todo)} more files that the site loads later, scanning them (--no-follow to skip)")
     except KeyboardInterrupt:
         stopped = True
         note("stopped, keeping what was found so far")
     pool.shutdown(wait=False, cancel_futures=True)
 
-    if a.analyze and (text := missing_files(results)):
-        print(text)
+    if a.analyze:
+        for text in (missing_files(results), leads(results)):
+            if text:
+                print(text)
     print(summary(results) + f" | {time.monotonic() - started:.1f}s")
     if a.output:
         as_json = a.output.lower().endswith(".json")
-        body = json.dumps(results, indent=2, ensure_ascii=False) if as_json else render(results, True)
+        body = json.dumps(results, indent=2, ensure_ascii=False) if as_json else render(results, True) + (leads(results) if a.analyze else "")
         Path(a.output).write_text(body + "\n", encoding="utf-8")
         print(f"Saved to {a.output} (secrets are saved in full)")
     if stopped:

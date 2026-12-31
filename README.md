@@ -13,7 +13,7 @@ python3 hunterx.py -file list.txt -out output.txt          # and save (.json als
 
 python3 hunterx.py -p https://target.com/ --source-maps    # every script a page loads
 python3 hunterx.py -f ./downloaded-js/                     # local files, no requests
-python3 hunterx.py -f app.js --analyze                     # what the code does, see below
+python3 hunterx.py -p https://target.com/ --analyze        # what to test first, see below
 python3 hunterx.py -url URL -H "Cookie: session=..."       # logged in
 ```
 
@@ -36,14 +36,17 @@ Run `python3 hunterx.py -h` for all options.
 
 ### `--analyze`
 
-Adds, for each file:
+```bash
+python3 hunterx.py -p https://target.com/ --analyze
+```
 
-- Requests with their method and parameters (`PUT /users/{id} [role]`)
-- Code worth reading by hand: HTML written from variables, sanitizer bypasses, `eval`, message listeners, redirects
-- Role names and browser storage keys
-- JS files the site loads later that you have not scanned yet
+- Finds and scans the files that the site loads later (lazy chunks). Same origin only. `--no-follow` turns this off.
+- Lists every request with its method and parameters (`PUT /users/{id} [role]`)
+- Ends with **where to start**: password reset, access to other users' data, role changes, SSRF, uploads, exports and admin areas, with what to check for each
+- Points at code worth reading: HTML written from variables, sanitizer bypasses, message listeners, redirects. Known library code is set aside.
+- Shows role names and browser storage keys
 
-These are places to look, not confirmed vulnerabilities.
+It reads code and sends no test requests to the API. These are leads, not confirmed vulnerabilities.
 
 ## Limits
 

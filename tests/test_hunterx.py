@@ -428,6 +428,48 @@ def test_analyze_hostile_input_is_fast():
     import time
     start = time.monotonic()
     for js in ('fetch("/a",{' * 20000, '.post("/a",{' * 20000, 'url:"/a",data:{' * 20000, 'a.PATH,"get")' * 20000,
-               '{1:"a",' * 20000, "a.innerHTML=" * 20000, ".postMessage(" * 20000, '"a":"b",' * 30000):
+               '{1:"a",' * 20000, "a.innerHTML=" * 20000, "a" * 250000, "eval(" * 30000, ".postMessage(" * 20000, '"a":"b",' * 30000):
         hunterx.analyse_deep(js)
     assert time.monotonic() - start < 20
+
+
+RUNTIME = 'r.u=e=>(7===e?"common":e)+"."+{7:"aaaa1111",8:"bbbb2222",9:"cccc3333"}[e]+".js"'
+
+
+def test_analyze_follows_files_loaded_later(servers, capsys):
+    start, seen = servers
+    port = start({
+        "/app/": (200, '<script src="runtime.js"></script><script src="main.js"></script>', {}),
+        "/app/runtime.js": (200, RUNTIME, {}),
+        "/app/main.js": (200, 'import("./lazy/x.js");import("https://other.example/y.js")', {}),
+        "/app/common.aaaa1111.js": (200, 'f=new FormData,f.append("userId",e),f.append("token",t),h.post(b+"/password/apply",f)', {}),
+        "/app/8.bbbb2222.js": (200, 'h.get(`/api/invoice/${e}`)', {}),
+        "/app/9.cccc3333.js": (200, "<!doctype html><title>app</title>", {}),
+        "/app/lazy/x.js": (200, 'h.put("/api/user/"+e,{role:t});import("./deep.js")', {}),
+        "/app/lazy/deep.js": (200, 'h.post("/api/import",{url:e})', {}),
+    })
+    url = f"http://127.0.0.1:{port}/app/"
+    assert hunterx.main(["-p", url, "--analyze"]) == 0
+    out = capsys.readouterr().out
+    assert "[userId, token]  <-- token and user id sent together" in out
+    assert all(x in out for x in ("Password reset", "Changing users", "(SSRF) (1)", "File upload", "(IDOR) (1)"))
+    assert "this is an HTML page" in out and "not scanned yet" not in out
+    assert len(seen) == len(set(seen)) == 8
+    seen.clear()
+    hunterx.main(["-p", url, "--analyze", "--no-follow"])
+    assert len(seen) == 3 and "not scanned yet (3)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("source,runtime,expected", [
+    ("https://t.io/", 'r.u=e=>"static/js/"+e+"."+{1:"aa"}[e]+".chunk.js"', "https://t.io/static/js/1.aa.chunk.js"),
+    ("https://t.io/static/js/main.js", 'r.u=e=>"static/js/"+e+"."+{1:"aa"}[e]+".chunk.js"', "https://t.io/static/js/1.aa.chunk.js"),
+    ("https://t.io/a/runtime.js", 'r.u=e=>e+"."+{1:"aa"}[e]+".js"', "https://t.io/a/1.aa.js"),
+    ("https://t.io/a (inline script 1)", 'r.u=e=>e+"."+{1:"aa"}[e]+".js"', "https://t.io/1.aa.js"),
+])
+def test_later_file_addresses(source, runtime, expected):
+    assert hunterx.later_files({"source": source, "analysis": hunterx.analyse_deep(runtime)}) == [expected]
+
+
+def test_library_code_is_set_aside():
+    notes = hunterx.analyse_deep('M.innerHTML=C+n.htmlPrefilter(u);' + ";" * 2000 + "box.innerHTML=t")["review"]
+    assert [n["library"] for n in notes] == [True, False]

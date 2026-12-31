@@ -164,3 +164,202 @@ def test_short_options_and_gzip(tmp_path, capsys):
     assert "/api/zipped" in out.read_text()
     assert hunterx.main(["-url", url]) == 0
     s.shutdown()
+
+
+def test_cookie_stays_with_named_origins(servers):
+    start, seen = servers
+    cdn = start({"/cdn.js": (200, '"/api/c"', {})})
+    page = start({"/": (200, f'<script src="http://localhost:{cdn}/cdn.js"></script><script src="/own.js"></script>', {}),
+                  "/own.js": (200, "", {})})
+    hunterx.main(["-p", f"http://127.0.0.1:{page}/", "--allow-host", "localhost", "-H", "Cookie: s=1"])
+    assert (cdn, "/cdn.js", None) in seen and (page, "/own.js", "s=1") in seen
+
+
+def test_cookie_not_sent_after_page_redirect(servers):
+    start, seen = servers
+    evil = start({"/": (200, '<script src="/e.js"></script>', {}), "/e.js": (200, "", {})})
+    page = start({"/": (302, "", {"Location": f"http://localhost:{evil}/"})})
+    hunterx.main(["-p", f"http://127.0.0.1:{page}/", "-H", "Cookie: s=1"])
+    assert (evil, "/e.js", None) in seen and (evil, "/e.js", "s=1") not in seen
+
+
+def test_https_upgrade_is_trusted():
+    c = hunterx.Client({"Cookie": "s=1"}, 5, 0, False, ["http://target.com/a.js"])
+    assert "Cookie" in c._headers("https://target.com/a.js")
+    assert "Cookie" not in c._headers("https://target.com.evil.com/a.js")
+    assert "Cookie" not in hunterx.Client({"Cookie": "s=1"}, 5, 0, False, ["https://t.com/"])._headers("http://t.com/")
+
+
+def test_secret_inside_endpoint_is_masked():
+    r = [{"source": "a", **hunterx.analyse(f'"/cb?token={AWS}"')}]
+    assert AWS not in hunterx.render(r, False) and AWS in hunterx.render(r, True)
+
+
+def test_base_href_and_spaces(servers):
+    start, seen = servers
+    port = start({"/": (200, '<base href="/static/"><script src="my app.js"></script>', {})})
+    hunterx.main(["-p", f"http://127.0.0.1:{port}/"])
+    assert (port, "/static/my%20app.js", None) in seen
+
+
+@pytest.mark.parametrize("js,expected", [
+    ('axios.get("users/list")', ["users/list"]),
+    ('x="\\u002Fapi\\u002Fx"', ["/api/x"]),
+    ('t.get("text/html")', []),
+    ('import x from "lodash/get"', []),
+])
+def test_relative_and_escaped_paths(js, expected):
+    assert values(js, "endpoints") == expected
+
+
+def test_bad_output_path_fails_before_scanning(servers):
+    start, seen = servers
+    port = start({})
+    with pytest.raises(SystemExit):
+        hunterx.main(["-url", f"http://127.0.0.1:{port}/a.js", "-out", "/no/such/dir/o.txt"])
+    assert seen == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT")
+def test_ctrl_c_stops_quickly_and_saves(tmp_path):
+    import signal
+    import socket
+    import subprocess
+    import time
+    hang = socket.create_server(("127.0.0.1", 0))  # accepts, never answers
+    (tmp_path / "l.txt").write_text(f"http://127.0.0.1:{hang.getsockname()[1]}/a.js")
+    (tmp_path / "a.js").write_text('fetch("/api/kept")')
+    out = tmp_path / "o.txt"
+    p = subprocess.Popen([sys.executable, hunterx.__file__, "-f", str(tmp_path / "a.js"), "-l", str(tmp_path / "l.txt"),
+                          "-o", str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    p.send_signal(signal.SIGINT)
+    assert p.wait(3) == 130
+    assert "/api/kept" in out.read_text()
+
+
+# Output of real minifiers (esbuild, terser, babel)
+@pytest.mark.parametrize("js,endpoints", [
+    ('fetch("/files/"+e+"/download")', ["/files/{var}/download"]),
+    ('fetch("/a/"+e+"/b/"+t.id+"/c?tab="+n)', ["/a/{var}/b/{var}/c?tab={var}"]),
+    ('fetch("/x/"+encodeURIComponent(e)+"/y")', ["/x/{var}/y"]),
+    ('fetch("/coupons/"+(a?t:e)+"/apply")', ["/coupons/{var}/apply"]),
+    ('fetch("/users/".concat(e,"/orders"))', ["/users/{var}/orders"]),
+    ('fetch("".concat(t.base,"/members/").concat(e))', ["{var}/members/{var}"]),
+    ('fetch("https://".concat(e,".site.io/status"))', ["https://{var}.site.io/status"]),
+    ('h.delete("carts/".concat(e))', ["carts/{var}"]),
+    ('x.open("POST","ajax/save")', ["ajax/save"]),
+    (r'n="{\"url\":\"/private/api\"}"', ["/private/api"]),
+    ('"auth/user-not-found";"auth/network-request-failed";"/v1/token"', ["/v1/token"]),
+    ('["and/or","MM/DD/YYYY","image/png","24/7","N/A","Africa/Cairo"]', []),
+])
+def test_built_code(js, endpoints):
+    assert values(js, "endpoints") == endpoints
+
+
+@pytest.mark.parametrize("js,params", [
+    ('axios.post("/o",{amount:e,"notify.email":t,deep:{no:1}})', ["amount", "notify.email", "deep"]),
+    ('h.patch("/m/".concat(encodeURIComponent(e),"/s"),{theme:t})', ["theme"]),
+    ('fetch("/l",{method:"POST",body:JSON.stringify({user:e,pass:t})})', ["user", "pass"]),
+    ('const p={orderId:e};axios.put("/o",p)', ["orderId"]),
+    ('$.ajax({url:"/c",data:{itemId:e}})', ["itemId"]),
+    ('new Vue({data:{visible:!0}})', []),
+    ('$.get("/p",{page:1})', ["page"]),
+    ('axios.get("/p",{headers:{a:1},params:{q:e}})', ["q"]),
+    ('ky.post("a/b",{json:{code:e}})', ["code"]),
+    ('new URLSearchParams({grant_type:"x"})', ["grant_type"]),
+    ('(n=new FormData).append("scan",o)', ["scan"]),
+    ('u+"?rt="+e+"&x="+t', ["rt", "x"]),
+])
+def test_built_params(js, params):
+    assert sorted(values(js, "params")) == sorted(params)
+
+
+@pytest.mark.parametrize("js,found", [
+    ('{password:"Adm1n@2024"}', ["Adm1n@2024"]),
+    ('{refreshToken:"9b1deb4d3b7d4bad9bdd2b0d7b3dcb6d"}', ["9b1deb4d3b7d4bad9bdd2b0d7b3dcb6d"]),
+    ('"Basic YWRtaW46c2VjcmV0MTIz"', ["Basic YWRtaW46c2VjcmV0MTIz"]),
+    ('"Basic Authentication required"', []),
+    ('{type:"password",password:"Enter password",token:"token_missing"}', []),
+])
+def test_secret_rules(js, found):
+    assert values(js, "secrets") == found
+
+
+def test_hostile_input_is_fast():
+    import time
+    start = time.monotonic()
+    for js in ('"/a"' + "+b" * 50000, "data:{" * 30000, "=JSON.stringify({" * 15000, "params:{a:" * 15000,
+               '"".concat(' * 20000, "`/a${" * 30000, ".post(a," * 20000, "\\" * 50000):
+        hunterx.analyse(js)
+    assert time.monotonic() - start < 15
+
+
+@pytest.mark.parametrize("raw", ["http://127.0.0.1:9/a.js\n".encode("utf-16"), b"\xef\xbb\xbfhttp://127.0.0.1:9/a.js\r\n# x\r\n"])
+def test_list_encodings(raw, tmp_path):
+    f = tmp_path / "l.txt"
+    f.write_bytes(raw)
+    assert hunterx.read_list(str(f)) == ["http://127.0.0.1:9/a.js"]
+
+
+@pytest.mark.parametrize("args", [["-url", "http://[bad"], ["-p", "http://[bad"], ["-url", ""], ["-url", "ftp://x/y"],
+                                  ["-url", "http://h:99999999/a"], ["-f", "missing.js"]])
+def test_bad_input_is_an_error_not_a_crash(args, capsys):
+    assert hunterx.main(args) == 1
+    assert "[!]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [["-H", "A: b\nC: d"], ["-H", "no colon"], ["--timeout", "-1"], ["-file", "missing.txt"]])
+def test_bad_options_are_explained(args):
+    with pytest.raises(SystemExit) as e:
+        hunterx.main(["-url", "http://127.0.0.1:9/a.js", *args])
+    assert e.value.code == 2
+
+
+def test_binary_list_is_refused(tmp_path):
+    f = tmp_path / "l.txt"
+    f.write_bytes(bytes(range(256)))
+    with pytest.raises(SystemExit):
+        hunterx.main(["-file", str(f)])
+
+
+def test_odd_servers(servers, capsys):
+    start, _ = servers
+    port = start({
+        "/charset.js": (200, '"/api/charset"', {"Content-Type": "text/javascript; charset=nope"}),
+        "/br.js": (200, "xx", {"Content-Encoding": "br"}),
+        "/loop.js": (302, "", {"Location": "/loop.js"}),
+        "/busy.js": (503, "", {"Retry-After": "0"}),
+    })
+    urls = [x for n in ("charset", "br", "loop", "busy") for x in ("-url", f"http://127.0.0.1:{port}/{n}.js")]
+    assert hunterx.main(urls) == 0
+    out = capsys.readouterr().out
+    assert all(x in out for x in ("/api/charset", "unsupported compression", "too many redirects", "HTTP 503"))
+
+
+def test_retry_after_busy(servers):
+    start, seen = servers
+    port = start({"/a.js": (503, "", {"Retry-After": "0"})})
+    client = hunterx.Client({}, 5, 0, False, [])
+    with pytest.raises(hunterx.HTTPError):
+        client.get(f"http://127.0.0.1:{port}/a.js")
+    assert len(seen) == 3
+
+
+def test_inline_source_map():
+    import base64
+
+    class Fake:
+        def get(self, url):
+            data = json.dumps({"sources": ["a.ts", None], "sourcesContent": ['fetch("/hidden")', None]})
+            return url, "1\n//# sourceMappingURL=data:application/json;base64," + base64.b64encode(data.encode()).decode()
+    assert "/hidden" in str(hunterx.scan_url(Fake(), "http://t/a.js", True))
+
+
+def test_console_that_cannot_print_every_character(tmp_path):
+    import os
+    import subprocess
+    (tmp_path / "a.js").write_text('fetch("https://실례.com/z")', encoding="utf-8")
+    r = subprocess.run([sys.executable, hunterx.__file__, "-f", str(tmp_path / "a.js")], capture_output=True,
+                       env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
+    assert r.returncode == 0 and b"endpoints: 1" in r.stdout

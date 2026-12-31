@@ -4,8 +4,10 @@
 Only test targets you are authorised to test.
 """
 import argparse
+import base64
 import json
 import math
+import os
 import re
 import ssl
 import sys
@@ -17,12 +19,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MAX_BYTES = 15 * 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
+RETRY = {429, 502, 503, 504}
 
 # --- patterns ---------------------------------------------------------------
 SECRETS = {
@@ -35,22 +38,62 @@ SECRETS = {
     "Stripe secret key": r"\b[sr]k_live_[A-Za-z0-9]{20,}",
     "SendGrid key": r"\bSG\.[\w-]{16,}\.[\w-]{16,}",
     "JWT": r"\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}",
+    "npm token": r"\bnpm_[A-Za-z0-9]{36}\b",
+    "Shopify token": r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b",
+    "Anthropic key": r"\bsk-ant-[\w-]{20,}",
+    "OpenAI key": r"\bsk-[\w-]{16,}T3BlbkFJ[\w-]{16,}",
+    "Twilio key": r"\bSK[0-9a-f]{32}\b",
+    "Mailgun key": r"\bkey-[0-9a-f]{32}\b",
+    "DigitalOcean token": r"\bdo[opr]_v1_[0-9a-f]{64}\b",
+    "Telegram bot token": r"\b\d{8,10}:AA[\w-]{33}(?![\w-])",
+    "Basic auth": r"\bBasic [A-Za-z0-9+/]{8,}={0,2}",
     "Private key": r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----",
     "Credentials in URL": r"\b[a-z][a-z0-9+.-]{1,15}://[^\s:/@\"'`<>]{1,80}:[^\s/@\"'`<>]{3,80}@[\w.-]+",
 }
 SECRETS = {name: re.compile(rx) for name, rx in SECRETS.items()}
 # name = "value" pairs; the value also has to look random (see is_random).
 # Values are matched first, then the name before them: far fewer starting points.
-VALUE = re.compile(r"""[:=]\s*(["'`])([^"'`\s]{12,200})\1""")
+VALUE = re.compile(r"""[:=]\s*(["'`])([^"'`\s]{6,200})\1""")
 SECRET_NAME = re.compile(
-    r"""([\w-]*(?:api_?-?key|secret|token|passw(?:or)?d|private_?-?key|credential)[\w-]*)["'`]?\s*$""", re.I)
+    r"""([\w-]*(?:api_?-?key|secret|token|passw(?:or)?d|pwd|passphrase|private_?-?key|credential)[\w-]*)["'`]?\s*$""", re.I)
+PASSWORD_NAME = re.compile(r"passw(?:or)?d|pwd|passphrase", re.I)
 
 # Matches only strings that hold URL characters. The closing quote is not consumed, so
 # a stray quote in minified code (e.g. inside a regex) cannot shift every later match.
-STRING = re.compile(r"""(["'`])((?:\$\{[^{}\n]{0,200}\}|\\/|[\w\-./~%:@+,;=&?#\[\]{}$()*!]){1,500})(?=\1)""")
+STRING = re.compile(r"""(["'`])((?:\$\{[^{}\n]{0,200}\}|\\/|\\u002[fF]|[\w\-./~%:@+,;=&?#\[\]{}$()*!]){1,500})(?=\1)""")
+# JSON kept inside a string: "{\"url\":\"/private\"}"
+ESCAPED = re.compile(r"""\\(["'])([\w\-./~%:@+,;=&?#\[\]{}$]{1,500})(?=\\\1)""")
 PATH_CHARS = re.compile(r"[\w\-./~%:@+,;=&?#\[\]{}$()*!]+")
 FILE_ROUTE = re.compile(r"[\w-]+(?:/[\w.-]+)*\.(?:php|aspx?|jspx?|do|action|json|graphql|cgi)(?:\?.*)?", re.I)
 API_ROUTE = re.compile(r"(?:api|rest|graphql|v\d{1,2}|auth|oauth2?|admin|internal)/[\w\-./{}$?=&%]+", re.I)
+# A relative path such as "users/list" is only trusted as the target of a request.
+REQUEST_CALL = re.compile(
+    r"""(?:\bfetch\(|\.(?:get|post|put|patch|delete|getJSON|request)\(|\.open\(\s*["'`][A-Za-z]{3,7}["'`]\s*,|\burl\s*:)\s*(["'`])([\w-]+/[\w\-./{}$?=&%:]{0,300})\1""")
+MIME = re.compile(r"(?:text|image|audio|video|font|multipart|application|model)/[\w.+-]+", re.I)
+
+# Firebase's error codes look like routes
+FIREBASE_CODE = re.compile(r"auth/[a-z]+(?:-[a-z0-9]+)+")
+
+# Strings joined at run time: "/a/"+id+"/b" and "/a/".concat(id,"/b")
+EXPR = r"[\w$][\w$.]{0,80}(?:\[[\w$.]{1,40}\]|\([^()\"'`]{0,60}\))?[\w$.]{0,40}"
+EXPR += r"|\([^()\"'`]{1,100}\)"  # (a ? b : c)
+PIECE = r"""(?:(["'`])((?:\\/|[\w\-./~%:@,;=&?#\[\]$*!{}]){0,300})\1|(""" + EXPR + "))"
+PLUS = re.compile(r"\s*\+\s*" + PIECE)
+CONCAT_ARG = re.compile(r"\s*" + PIECE + r"\s*([,)])")
+EMPTY_CONCAT = re.compile(r"""(["'])\1(?=\.concat\()""")
+
+# Objects whose keys are request parameters
+ARG = r"(?:[^{}()\n;]|\$\{[^{}\n]{0,100}\}|\([^()\n;]{0,100}\)|\((?:[^()\n;]|\([^()\n;]{0,60}\)){0,100}\)){1,200}?,\s*"
+BODY = re.compile(
+    r"""(?:(?:\b(?:body|data)\s*:|=|\.send\(|\.sendBeacon\(""" + ARG + r""")\s*JSON\.stringify\(|new\s+(?:\w{1,20}\.)?URLSearchParams\(|\bparams\s*:|\{\s*json\s*:|\.send\(|\.(?:post|put|patch|getJSON)\(""" + ARG + r""")\s*(?=\{)""")
+BODY_VAR = re.compile(r"""(?:\.(?:post|put|patch|getJSON)\(""" + ARG + r"""|(?:\bbody\s*:|\.send\()\s*JSON\.stringify\()([\w$]{1,40})\s*[,)]""")
+GET_ARGS = re.compile(r"\.get\(" + ARG + r"(?=\{)")  # $.get(url,{page:1}), but not axios.get(url,{headers:...})
+GET_CONFIG = {"params", "headers", "signal", "timeout", "responseType", "withCredentials", "baseURL", "cancelToken",
+              "validateStatus", "observe", "context", "cache", "auth", "transformResponse"}
+QUERY_PIECE = re.compile(r"""(?:["'`}][?&]|\.send\(\s*["'`])([\w.\[\]-]{1,60})=""")  # url+"?id="+x
+DATA = re.compile(r"\bdata\s*:\s*(?=\{)")  # common outside requests, so it needs a url or method beside it
+NEAR_REQUEST = re.compile(r"\b(?:url|method)\s*:")
+KEY = re.compile(r"""\s*(?:(["'])([\w.\[\]-]{1,60})\1|([\w$]{1,60}))\s*([:,}])""")
 STATIC = re.compile(r"\.(?:png|jpe?g|gif|svg|ico|webp|css|woff2?|ttf|eot|mp[34]|webm)$", re.I)
 NOISE_HOSTS = {"w3.org", "schema.org", "json-schema.org", "spec.openapis.org", "spdx.org", "reactjs.org", "react.dev",
                "fb.me"}
@@ -59,7 +102,7 @@ SOCIAL_HOSTS = {"twitter.com", "x.com", "facebook.com", "instagram.com", "tiktok
                 "pinterest.com", "soundcloud.com"}
 INTERPOLATION = re.compile(r"\$\{[^{}]*\}")
 PARAM_CALL = re.compile(
-    r"""(?:searchParams|URLSearchParams|params|formData|query)\w*(?:\([^()]*\))?\.(?:getAll|get|set|append|has|delete)\(\s*["'`]([\w.\[\]-]{1,60})["'`]""",
+    r"""(?:searchParams|URLSearchParams|params|formData|query)\w*(?:\([^()]*\))?\)?\.(?:getAll|get|set|append|has|delete)\(\s*["'`]([\w.\[\]-]{1,60})["'`]""",
     re.I)
 # Minified code renames these variables (p=new URLSearchParams(x);p.get("next")), so follow the
 # variable for a short distance. Names are reused across functions, hence the limit.
@@ -75,13 +118,72 @@ def is_random(value: str) -> bool:
     if len(value) < 12 or not re.search(r"\d", value) or not re.search(r"[A-Za-z]", value):
         return False
     entropy = -sum(n / len(value) * math.log2(n / len(value)) for n in Counter(value).values())
-    return entropy >= 3.2
+    # hex uses few letters, so its entropy is lower even when it is random
+    return entropy >= (2.8 if len(value) >= 20 and re.fullmatch(r"[0-9a-fA-F-]+", value) else 3.2)
+
+
+def is_basic_auth(value: str) -> bool:
+    """'Basic Authentication' is text; 'Basic dXNlcjpwYXNz' decodes to user:pass."""
+    try:
+        text = base64.b64decode(value.split()[1], validate=True).decode()
+    except ValueError:
+        return False
+    return ":" in text and text.isprintable()
+
+
+def join_pieces(text: str, value: str, pos: int) -> tuple[str, int]:
+    """Follow + and .concat() after the string that closes at pos."""
+    for _ in range(30):
+        if text.startswith(".concat(", pos):
+            pos += len(".concat(")
+            while m := CONCAT_ARG.match(text, pos):
+                value += m.group(2) if m.group(1) else "{var}"
+                pos = m.end()
+                if m.group(4) == ")":
+                    break
+            else:
+                break
+        elif m := PLUS.match(text, pos):
+            value += m.group(2) if m.group(1) else "{var}"
+            pos = m.end()
+        else:
+            break
+    return value, pos
+
+
+def object_keys(text: str, pos: int) -> tuple[list[tuple[str, int]], int]:
+    """Top-level keys of the object literal that opens at pos."""
+    keys, depth, expect, end = [], 0, False, min(len(text), pos + 4000)
+    while pos < end:
+        c = text[pos]
+        if expect:
+            expect = False
+            m = KEY.match(text, pos)
+            if m:
+                keys.append((m.group(2) or m.group(3), pos))
+                pos = m.end(4) - 1
+                continue
+        if c in "\"'`":
+            pos += 1
+            while pos < end and text[pos] != c:
+                pos += 2 if text[pos] == "\\" else 1
+        elif c in "{[(":
+            depth += 1
+            expect = depth == 1
+        elif c in "}])":
+            depth -= 1
+            if depth <= 0:
+                break
+        elif c == "," and depth == 1:
+            expect = True
+        pos += 1
+    return keys, pos
 
 
 def classify(raw: str) -> str | None:
     """Return a cleaned endpoint, or None when the string is not one."""
     # A nested template leaves an unfinished "${...": keep the part before it.
-    value = INTERPOLATION.sub("{var}", raw.replace("\\/", "/")).partition("${")[0].strip()
+    value = INTERPOLATION.sub("{var}", re.sub(r"\\/|\\u002f", "/", raw, flags=re.I)).partition("${")[0].strip()
     path = re.split(r"[?#]", value, maxsplit=1)[0]
     if not PATH_CHARS.fullmatch(value) or STATIC.search(path):
         return None
@@ -93,6 +195,8 @@ def classify(raw: str) -> str | None:
         site = host.removeprefix("www.")
         if site in NOISE_HOSTS or (site in SOCIAL_HOSTS and "?" not in value and value.endswith((site, "/", "@"))):
             return None
+        if "{var}" in host and "." not in host:  # "https://"+host+"/path"
+            return value if re.search(r"/[A-Za-z]{2}", path[8:].replace("{var}", "")) else None
         return value if "." in host or host == "localhost" else None
     if value.startswith(("/", "./", "../", "{var}/")):
         # The rest are fragments of code between two strings, such as '/},{begin:/'.
@@ -112,15 +216,67 @@ def analyse(text: str) -> dict:
         return lo
 
     endpoints, params, secrets = {}, {}, {}
-    for m in STRING.finditer(text):
-        found = classify(m.group(2))
-        if not found:
+    strings, joined_until = [], 0
+    firebase = "auth/network-request-failed" in text
+    budget = 5 * len(text) + 100_000  # keeps hostile files from being scanned over and over
+
+    def add_keys(pos: int) -> None:
+        nonlocal budget
+        if budget > 0:
+            keys, stop = object_keys(text, pos)
+            budget -= stop - pos
+            for name, at in keys:
+                if name != "json":  # ky.post(url,{json:{...}}): the inner object holds the parameters
+                    params.setdefault(name, line(at))
+
+    starts = sorted([(m.start(), m.end(), "") for m in EMPTY_CONCAT.finditer(text)]
+                    + [(m.start(), m.end() + 1, m.group(2)) for m in STRING.finditer(text)])
+    for start, end, value in starts:
+        if start < joined_until:
+            continue  # already part of a longer endpoint
+        if not value or re.match(r"\\?/|\.{1,2}/|https?:|wss?:|\$\{", value):
+            whole, stop = join_pieces(text, value, end)
+            if stop > end and classify(whole):
+                value, joined_until = whole, stop
+        strings.append((start, classify(value)))
+    for m in REQUEST_CALL.finditer(text):
+        if not MIME.fullmatch(m.group(2)):
+            whole, _ = join_pieces(text, m.group(2), m.end())
+            strings.append((m.start(1), (classify("/" + whole) or "")[1:]))
+    for m in ESCAPED.finditer(text):
+        strings.append((m.start(), classify(m.group(2))))
+    for start, found in strings:
+        if not found or (firebase and FIREBASE_CODE.fullmatch(found)):
             continue
-        endpoints.setdefault(found, line(m.start()))
+        endpoints.setdefault(found, line(start))
         query = found.partition("?")[2].partition("#")[0]
         for name, _ in parse_qsl(query, keep_blank_values=True):
             if re.fullmatch(r"[\w.\[\]-]{1,60}", name):
-                params.setdefault(name, line(m.start()))
+                params.setdefault(name, line(start))
+    for m in BODY.finditer(text):
+        add_keys(m.end())
+    for m in GET_ARGS.finditer(text):
+        if budget > 0:
+            keys, stop = object_keys(text, m.end())
+            budget -= stop - m.end()
+            if not GET_CONFIG & {name for name, _ in keys}:
+                for name, at in keys:
+                    params.setdefault(name, line(at))
+    for m in BODY_VAR.finditer(text):  # p={id:1};axios.post(url,p)
+        before = text[max(0, m.start() - 1500):m.start()]
+        made = [x for x in re.finditer(r"(?<![\w$.])" + re.escape(m.group(1)) + r"\s*=\s*(?=\{)", before)]
+        if made:
+            add_keys(m.start() - len(before) + made[-1].end())
+    for m in DATA.finditer(text):
+        if NEAR_REQUEST.search(text[max(0, m.start() - 200):m.start()]):
+            add_keys(m.end())
+        elif budget > 0:
+            _, stop = object_keys(text, m.end())
+            budget -= stop - m.end()
+            if NEAR_REQUEST.search(text[stop:stop + 200]):
+                add_keys(m.end())
+    for m in QUERY_PIECE.finditer(text):
+        params.setdefault(m.group(1), line(m.start()))
     for m in PARAM_CALL.finditer(text):
         params.setdefault(m.group(1), line(m.start()))
     for m in PARAM_VAR.finditer(text):
@@ -130,13 +286,18 @@ def analyse(text: str) -> dict:
             params.setdefault(c.group(1), line(c.start()))
     for kind, rx in SECRETS.items():
         for m in rx.finditer(text):
+            if kind == "Basic auth" and not is_basic_auth(m.group(0)):
+                continue
             secrets.setdefault(m.group(0), (kind, line(m.start())))
     for m in VALUE.finditer(text):
         value = m.group(2)
-        if not is_random(value) or any(value in s or s in value for s in secrets):
+        random = is_random(value)
+        if not (random or (len(value) < 12 and re.search(r"\d", value) and re.search(r"[A-Za-z]", value))):
             continue
         name = SECRET_NAME.search(text[max(0, m.start() - 80):m.start()])
-        if name and not classify(value):
+        if not name or not (random or PASSWORD_NAME.search(name.group(1))):
+            continue
+        if not classify(value) and not any(value in s or s in value for s in secrets):
             secrets[value] = (f"Possible secret ({name.group(1)})", line(m.start()))
     return {
         "endpoints": [{"value": v, "line": n} for v, n in endpoints.items()],
@@ -152,15 +313,32 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Client:
-    """Follows redirects itself, so your cookies never reach another origin."""
+    """Sends your headers only to origins you named (-u, -l, -p), never to ones a page or redirect leads to."""
 
-    def __init__(self, headers, timeout, delay, insecure):
+    def __init__(self, headers, timeout, delay, insecure, trusted):
         ctx = ssl.create_default_context()
         if insecure:
             ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
         self.opener = build_opener(NoRedirect, HTTPSHandler(context=ctx))
         self.headers, self.timeout, self.delay = headers, timeout, delay
         self.lock, self.next_at = threading.Lock(), 0.0
+        self.trusted = {origin(u) for u in trusted} - {""}
+        # http://target -> https://target is the same site, only safer
+        self.trusted |= {"https" + o[4:] for o in self.trusted if re.fullmatch(r"http://[^:]+", o)}
+        self.noted = set()
+
+    def _headers(self, url: str) -> dict:
+        headers = {"User-Agent": f"hunterx.js/{VERSION}", "Accept-Encoding": "gzip"}
+        site = origin(url)
+        if site in self.trusted:
+            headers.update(self.headers)
+        elif self.headers:
+            with self.lock:
+                new = site not in self.noted
+                self.noted.add(site)
+            if new:
+                note(f"your headers were not sent to {site}")
+        return headers
 
     def _wait(self):
         if not self.delay:
@@ -171,29 +349,54 @@ class Client:
             self.next_at = start + self.delay
         time.sleep(start - now)
 
-    def get(self, url: str, auth_origin: str) -> tuple[str, str]:
-        for _ in range(6):
+    def _read(self, response) -> bytes:
+        """The socket timeout restarts with every byte, so also limit the total time."""
+        chunks, size, deadline = [], 0, time.monotonic() + self.timeout * 4
+        while size <= MAX_BYTES and (chunk := response.read1(65536)):
+            chunks.append(chunk)
+            size += len(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError("download is too slow")
+        return b"".join(chunks)
+
+    def get(self, url: str) -> tuple[str, str]:
+        redirects = retries = 0
+        while redirects <= 5:
             if urlsplit(url).scheme not in ("http", "https"):
                 raise ValueError("only http and https are supported")
-            headers = {"User-Agent": f"hunterx.js/{VERSION}", "Accept-Encoding": "gzip"}
-            if origin(url) == auth_origin:
-                headers.update(self.headers)
+            url = quote(url, safe="%/:=&?~#+!$,;'@()*[]")  # spaces and non-ASCII characters
             self._wait()
             try:
-                with self.opener.open(Request(url, headers=headers), timeout=self.timeout) as r:
-                    data = r.read(MAX_BYTES + 1)
-                    if r.headers.get("Content-Encoding", "").lower() == "gzip":
+                with self.opener.open(Request(url, headers=self._headers(url)), timeout=self.timeout) as r:
+                    data = self._read(r)
+                    encoding = r.headers.get("Content-Encoding", "identity").strip().lower()
+                    if encoding in ("gzip", "x-gzip"):
                         # bounded, so a tiny file cannot unpack into gigabytes
                         data = zlib.decompressobj(31).decompress(data, MAX_BYTES + 1)
+                    elif encoding not in ("identity", ""):
+                        raise ValueError(f"unsupported compression: {printable(encoding)}")
                     if len(data) > MAX_BYTES:
                         raise ValueError("file is larger than 15 MB")
-                    return url, data.decode(r.headers.get_content_charset() or "utf-8", "replace")
+                    try:
+                        return url, data.decode(r.headers.get_content_charset() or "utf-8", "replace")
+                    except LookupError:  # the server named a charset that does not exist
+                        return url, data.decode("utf-8", "replace")
             except HTTPError as e:
                 location = e.headers.get("Location")
-                if e.code not in REDIRECTS or not location:
+                if e.code in RETRY and retries < 2:
+                    retries += 1
+                    wait = e.headers.get("Retry-After") or ""
+                    time.sleep(min(int(wait), 10) if wait.isdecimal() else retries)
+                elif e.code in REDIRECTS and location:
+                    redirects += 1
+                    url = urljoin(url, location)
+                else:
                     raise
-                url = urljoin(url, location)
         raise ValueError("too many redirects")
+
+
+def note(text: str) -> None:
+    print(f"[i] {printable(text)}", file=sys.stderr)
 
 
 def with_scheme(url: str) -> str:
@@ -202,14 +405,17 @@ def with_scheme(url: str) -> str:
 
 
 def origin(url: str) -> str:
-    u = urlsplit(url)
+    try:
+        u = urlsplit(url)
+    except ValueError:  # e.g. "http://[bad"
+        return ""
     return f"{u.scheme}://{u.netloc}".lower()
 
 
 class Scripts(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.src, self.inline, self._open = [], [], False
+        self.src, self.inline, self.base, self._open = [], [], "", False
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -217,6 +423,8 @@ class Scripts(HTMLParser):
             self._open = not a.get("src")
             if a.get("src"):
                 self.src.append(a["src"])
+        elif tag == "base" and a.get("href") and not self.base:
+            self.base = a["href"]
         elif tag == "link" and a.get("href") and (a.get("as") == "script" or a.get("rel") == "modulepreload"):
             self.src.append(a["href"])
 
@@ -230,36 +438,46 @@ class Scripts(HTMLParser):
 
 
 def scan_url(client: Client, url: str, source_maps: bool) -> list[dict]:
-    final, text = client.get(url, origin(url))
+    final, text = client.get(url)
+    if re.match(r"\s*<(?:!doctype|html)", text, re.I):
+        note(f"{final} returned an HTML page, not JavaScript (login or error page?)")
     results = [{"source": final, **analyse(text)}]
     refs = SOURCE_MAP.findall(text)
-    if source_maps and refs and not refs[-1].startswith("data:"):
-        map_url = urljoin(final, refs[-1])
-        if origin(map_url) == origin(final):
-            try:
-                data = json.loads(client.get(map_url, origin(url))[1])
-                for name, code in zip(data.get("sources") or [], data.get("sourcesContent") or []):
-                    if code and "node_modules" not in name:
-                        results.append({"source": f"{map_url} -> {name}", **analyse(code)})
-            except Exception as e:
-                results.append({"source": map_url, "error": describe(e)})
+    if not source_maps or not refs:
+        return results
+    inline = refs[-1].startswith("data:")
+    map_url = f"{final} (inline map)" if inline else urljoin(final, refs[-1])
+    if not inline and origin(map_url) != origin(final):
+        return results
+    try:
+        if inline:
+            raw = base64.b64decode(refs[-1].partition(",")[2]).decode("utf-8", "replace")
+        else:
+            raw = client.get(map_url)[1]
+        data = json.loads(re.sub(r"^\)\]\}'[^\n]*\n", "", raw))
+        for part in [data] + [x.get("map") or {} for x in data.get("sections") or []]:
+            for name, code in zip(part.get("sources") or [], part.get("sourcesContent") or []):
+                if isinstance(code, str) and "node_modules" not in str(name):
+                    results.append({"source": f"{map_url} -> {name}", **analyse(code)})
+    except Exception as e:
+        results.append({"source": map_url, "error": describe(e)})
     return results
 
 
 def page_scripts(client: Client, page: str, extra_hosts: set[str]) -> tuple[list[str], list[dict]]:
-    final, html = client.get(page, origin(page))
+    final, html = client.get(page)
     parser = Scripts()
     parser.feed(html)
     allowed = {urlsplit(page).hostname, urlsplit(final).hostname} | extra_hosts
     urls, skipped = [], set()
     for src in parser.src:
-        u = urljoin(final, src)
+        u = urljoin(urljoin(final, parser.base), src)
         if urlsplit(u).hostname in allowed:
             urls.append(u)
         else:
             skipped.add(urlsplit(u).hostname or u)
     if skipped:
-        print(f"[i] {page}: skipped scripts on {', '.join(sorted(skipped))} (use --allow-host)", file=sys.stderr)
+        note(f"{page}: skipped scripts on {', '.join(sorted(skipped))} (use --allow-host)")
     inline = [{"source": f"{final} (inline script {i})", **analyse(t)} for i, t in enumerate(parser.inline, 1)]
     return urls, inline
 
@@ -288,7 +506,10 @@ def render_one(r: dict, show_secrets: bool) -> str:
         if r[key]:
             out.append(f"  {key} ({len(r[key])})")
         for item in r[key]:
-            value = item["value"] if key != "secrets" or show_secrets else mask(item["value"])
+            value = item["value"]
+            if not show_secrets:  # an endpoint can contain a secret too, e.g. /cb?token=...
+                for secret in r["secrets"]:
+                    value = value.replace(secret["value"], mask(secret["value"]))
             kind = f"[{item['type']}] " if key == "secrets" else ""
             out.append(f"    {item['line']:>6}  {printable(kind + value)}")
     return "\n".join(out)
@@ -309,7 +530,25 @@ def parse_header(value: str) -> tuple[str, str]:
     name, sep, content = value.partition(":")
     if not sep or not name.strip():
         raise argparse.ArgumentTypeError("use 'Name: value'")
+    if not value.isprintable() or not value.isascii():
+        raise argparse.ArgumentTypeError("headers can only hold plain English characters, on one line")
     return name.strip(), content.strip()
+
+
+def positive(value: str) -> float:
+    number = float(value)
+    if not 0 < number < 100000:
+        raise ValueError
+    return number
+
+
+def read_list(path: str) -> list[str]:
+    raw = Path(path).read_bytes()
+    # PowerShell's > writes UTF-16
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace")
+    if "\0" in text or "\ufffd" in text:
+        raise ValueError(f"{path} is not a text file")
+    return [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
 
 
 def main(argv=None) -> int:
@@ -323,7 +562,7 @@ def main(argv=None) -> int:
     p.add_argument("-H", "--header", action="append", default=[], type=parse_header, help="extra header, e.g. 'Cookie: a=b'")
     p.add_argument("-t", "--threads", type=int, default=10, help="parallel downloads (default 10)")
     p.add_argument("--delay", type=float, default=0, help="seconds between requests, for programs with a rate limit")
-    p.add_argument("--timeout", type=float, default=15)
+    p.add_argument("--timeout", type=positive, default=15)
     p.add_argument("--allow-host", action="append", default=[], help="also scan scripts on this host (with -p)")
     p.add_argument("--source-maps", action="store_true", help="also read source maps on the same origin")
     p.add_argument("--show-secrets", action="store_true", help="print secrets in full instead of masked")
@@ -342,16 +581,19 @@ def main(argv=None) -> int:
 
     if a.list:
         try:
-            lines = Path(a.list).read_text(encoding="utf-8-sig").splitlines()
-        except OSError as e:
+            urls += read_list(a.list)
+        except (OSError, ValueError) as e:
             p.error(str(e))
-        urls += [s.strip() for s in lines if s.strip() and not s.lstrip().startswith("#")]
     if not (urls or a.page or a.file):
         p.error("give at least one of -u, -l, -p or -f")
 
-    client = Client(dict(a.header), a.timeout, max(a.delay, 0), a.insecure)
+    if a.output and (Path(a.output).is_dir() or not Path(a.output).absolute().parent.is_dir()):
+        p.error(f"cannot write to {a.output}")
+
     urls = [with_scheme(u) for u in urls]
-    for page in map(with_scheme, a.page):
+    pages = [with_scheme(u) for u in a.page]
+    client = Client(dict(a.header), a.timeout, max(a.delay, 0), a.insecure, urls + pages)
+    for page in pages:
         try:
             found, inline = page_scripts(client, page, set(a.allow_host))
             urls += found
@@ -374,9 +616,14 @@ def main(argv=None) -> int:
         except Exception as e:
             return [{"source": url, "error": describe(e)}]
 
-    with ThreadPoolExecutor(max(a.threads, 1)) as pool:
+    pool, stopped = ThreadPoolExecutor(max(a.threads, 1)), False
+    try:
         for done in as_completed([pool.submit(job, u) for u in dict.fromkeys(urls)]):
             add(done.result())
+    except KeyboardInterrupt:
+        stopped = True
+        note("stopped, keeping what was found so far")
+    pool.shutdown(wait=False, cancel_futures=True)
 
     print(summary(results) + f" | {time.monotonic() - started:.1f}s")
     if a.output:
@@ -384,11 +631,22 @@ def main(argv=None) -> int:
         body = json.dumps(results, indent=2, ensure_ascii=False) if as_json else render(results, True)
         Path(a.output).write_text(body + "\n", encoding="utf-8")
         print(f"Saved to {a.output} (secrets are saved in full)")
+    if stopped:
+        return 130
     return 1 if results and all("error" in r for r in results) else 0
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        for stream in (sys.stdout, sys.stderr):  # old Windows consoles cannot print every character
+            stream.reconfigure(errors="replace")
+        code = main()
+        sys.stdout.flush()
     except KeyboardInterrupt:
-        sys.exit(130)
+        code = 130
+    except BrokenPipeError:  # e.g. piped into head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        code = 0
+    if code == 130:
+        os._exit(130)  # do not wait for downloads still in progress
+    sys.exit(code)

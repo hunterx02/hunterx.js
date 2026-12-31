@@ -24,18 +24,18 @@ Run `python3 hunterx.py -h` for all options.
 
 ## Features
 
-- Endpoints: full URLs, paths, API routes and template strings (`/users/${id}` becomes `/users/{var}`)
-- Parameters from query strings and `URLSearchParams` / `FormData` calls, including minified variable names
+- Endpoints: full URLs, paths, API routes and template strings (`/users/${id}` becomes `/users/{var}`), and paths joined with `+` or `.concat()`
+- Parameters from query strings, `URLSearchParams` / `FormData` calls and request bodies, including minified variable names
 - Known key formats, plus `apiKey = "..."` style values that look random
 - Line number for every result
 - Original source code recovered from source maps
 - Stays on the page's own host unless you add `--allow-host`
-- Your headers and cookies are never sent to another origin, even after a redirect
+- Your headers and cookies only go to the sites you name with `-url`, `-file` or `-p`, not to CDNs or redirect targets
 - Secrets are masked in the terminal. Files saved with `-o` contain them in full.
 
 ## Limits
 
-It matches patterns and does not run the JavaScript, so it misses URLs built from separate pieces and can report false positives. A key it finds is not proof of a vulnerability: Google API keys, for example, are often meant to be public.
+It matches patterns and does not run the JavaScript, so it misses some URLs that are built at run time and can report false positives. A key it finds is not proof of a vulnerability: Google API keys, for example, are often meant to be public.
 
 Tests: `python -m pytest`
 

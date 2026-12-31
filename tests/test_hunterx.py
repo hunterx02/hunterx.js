@@ -272,6 +272,7 @@ def test_built_code(js, endpoints):
     ('u+"?rt="+e+"&x="+t', ["rt", "x"]),
     ('t.path("docId",e.docId,{}),t.query("page",e.page,{})', ["docId", "page"]),
     ('$(e).query("div.item")', []),
+    ('typeof{}?module.exports=e:0', []),
 ])
 def test_built_params(js, params):
     assert sorted(values(js, "params")) == sorted(params)

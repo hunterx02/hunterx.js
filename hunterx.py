@@ -23,7 +23,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 MAX_BYTES = 15 * 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 RETRY = {429, 502, 503, 504}
@@ -281,7 +281,8 @@ def extract(text: str) -> dict:
     for m in BUILDER.finditer(text):
         params.setdefault(m.group(1), line(m.start()))
     for m in QUERY_PIECE.finditer(text):
-        params.setdefault(m.group(1), line(m.start()))
+        if m.group(1) != "module.exports":  # {}?module.exports=e
+            params.setdefault(m.group(1), line(m.start()))
     for m in PARAM_CALL.finditer(text):
         if m.group(1) != "module.exports":
             params.setdefault(m.group(1), line(m.start()))

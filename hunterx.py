@@ -22,7 +22,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MAX_BYTES = 15 * 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 RETRY = {429, 502, 503, 504}
@@ -89,7 +89,9 @@ BODY = re.compile(
 BODY_VAR = re.compile(r"""(?:\.(?:post|put|patch|getJSON)\(""" + ARG + r"""|(?:\bbody\s*:|\.send\()\s*JSON\.stringify\()([\w$]{1,40})\s*[,)]""")
 GET_ARGS = re.compile(r"\.get\(" + ARG + r"(?=\{)")  # $.get(url,{page:1}), but not axios.get(url,{headers:...})
 GET_CONFIG = {"params", "headers", "signal", "timeout", "responseType", "withCredentials", "baseURL", "cancelToken",
-              "validateStatus", "observe", "context", "cache", "auth", "transformResponse"}
+              "validateStatus", "observe", "context", "cache", "auth", "transformResponse", "optional", "self", "skipSelf"}
+# Angular clients made by ng-openapi-gen: e.query("page",t.page,{})
+BUILDER = re.compile(r"""\.(?:query|path)\(\s*["'`]([\w.\[\]-]{1,60})["'`]\s*,\s*[\w$]""")
 QUERY_PIECE = re.compile(r"""(?:["'`}][?&]|\.send\(\s*["'`])([\w.\[\]-]{1,60})=""")  # url+"?id="+x
 DATA = re.compile(r"\bdata\s*:\s*(?=\{)")  # common outside requests, so it needs a url or method beside it
 NEAR_REQUEST = re.compile(r"\b(?:url|method)\s*:")
@@ -275,6 +277,8 @@ def analyse(text: str) -> dict:
             budget -= stop - m.end()
             if NEAR_REQUEST.search(text[stop:stop + 200]):
                 add_keys(m.end())
+    for m in BUILDER.finditer(text):
+        params.setdefault(m.group(1), line(m.start()))
     for m in QUERY_PIECE.finditer(text):
         params.setdefault(m.group(1), line(m.start()))
     for m in PARAM_CALL.finditer(text):

@@ -270,6 +270,8 @@ def test_built_code(js, endpoints):
     ('new URLSearchParams({grant_type:"x"})', ["grant_type"]),
     ('(n=new FormData).append("scan",o)', ["scan"]),
     ('u+"?rt="+e+"&x="+t', ["rt", "x"]),
+    ('t.path("docId",e.docId,{}),t.query("page",e.page,{})', ["docId", "page"]),
+    ('$(e).query("div.item")', []),
 ])
 def test_built_params(js, params):
     assert sorted(values(js, "params")) == sorted(params)

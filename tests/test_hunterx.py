@@ -14,7 +14,7 @@ AWS = "AKIA" + "IOSFODNN7EXAMPLE"
 
 
 def values(js, key):
-    return [i["value"] for i in hunterx.analyse(js)[key]]
+    return [i["value"] for i in hunterx.extract(js)[key]]
 
 
 @pytest.mark.parametrize("js,expected", [
@@ -79,12 +79,12 @@ def test_with_scheme(given, expected):
 
 
 def test_secrets():
-    found = hunterx.analyse(f'\n\nvar k="{AWS}"; var apiKey = "a8F3kq92LmZx01Pv"; password: "Enter password"')["secrets"]
+    found = hunterx.extract(f'\n\nvar k="{AWS}"; var apiKey = "a8F3kq92LmZx01Pv"; password: "Enter password"')["secrets"]
     assert [(s["value"], s["line"]) for s in found] == [(AWS, 3), ("a8F3kq92LmZx01Pv", 3)]
 
 
 def test_masking_and_escape_codes():
-    r = [{"source": "a\x1b[31m", **hunterx.analyse(f'"{AWS}"')}]
+    r = [{"source": "a\x1b[31m", **hunterx.extract(f'"{AWS}"')}]
     assert AWS not in hunterx.render(r, False) and AWS in hunterx.render(r, True)
     assert "\x1b" not in hunterx.render(r, True)
 
@@ -191,7 +191,7 @@ def test_https_upgrade_is_trusted():
 
 
 def test_secret_inside_endpoint_is_masked():
-    r = [{"source": "a", **hunterx.analyse(f'"/cb?token={AWS}"')}]
+    r = [{"source": "a", **hunterx.extract(f'"/cb?token={AWS}"')}]
     assert AWS not in hunterx.render(r, False) and AWS in hunterx.render(r, True)
 
 
@@ -293,7 +293,7 @@ def test_hostile_input_is_fast():
     start = time.monotonic()
     for js in ('"/a"' + "+b" * 50000, "data:{" * 30000, "=JSON.stringify({" * 15000, "params:{a:" * 15000,
                '"".concat(' * 20000, "`/a${" * 30000, ".post(a," * 20000, "\\" * 50000):
-        hunterx.analyse(js)
+        hunterx.extract(js)
     assert time.monotonic() - start < 15
 
 
@@ -365,3 +365,68 @@ def test_console_that_cannot_print_every_character(tmp_path):
     r = subprocess.run([sys.executable, hunterx.__file__, "-f", str(tmp_path / "a.js")], capture_output=True,
                        env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
     assert r.returncode == 0 and b"endpoints: 1" in r.stdout
+
+
+def requests(js):
+    return [(e["method"], e["path"], e["params"]) for e in hunterx.analyse_deep(js)["api"]]
+
+
+@pytest.mark.parametrize("js,expected", [
+    ('axios.post("/o",{amount:e})', [("POST", "/o", ["amount"])]),
+    ('h.delete("/m/"+e)', [("DELETE", "/m/{var}", [])]),
+    ('axios.get("/s?a=1",{params:{q:e}})', [("GET", "/s?a=1", ["a", "q"])]),
+    ('fetch("/l",{method:"PUT",body:JSON.stringify({user:e})})', [("PUT", "/l", ["user"])]),
+    ('fetch(`/u/${e}`)', [("GET", "/u/{var}", [])]),
+    ('$.ajax({type:"POST",url:"/c",data:{itemId:e}})', [("POST", "/c", ["itemId"])]),
+    ('x.open("DELETE","/z/"+e)', [("DELETE", "/z/{var}", [])]),
+    ('this.http.get(t.c.apiUrl+`/user/${e}/restore`)', [("GET", "/user/{var}/restore", [])]),
+    ('$.ajax({url:base+"/c/"+e,method:"PUT"})', [("PUT", "/c/{var}", [])]),
+    ('m.get("text/html");cache.get("key")', []),
+    ('function f(e,t){const n=new R(t,f.PATH,"put");return n&&(n.path("id",e.id,{}),n.query("full",e.full,{}),n.body(e.body,"a/b")),'
+     'e.request(n.build())}f.PATH="/api/x/{id}";', [("PUT", "/api/x/{id}", ["full", "(body)"])]),
+])
+def test_requests(js, expected):
+    assert requests(js) == expected
+
+
+@pytest.mark.parametrize("js,kinds", [
+    ('e.innerHTML=t', ["HTML written from a variable"]),
+    ('e.innerHTML="<b>x</b>";', []),
+    ('e.innerHTML==t', []),
+    ('window.addEventListener("message",e=>{run(e.data)})', ["Message listener (no origin check seen nearby)"]),
+    ('window.addEventListener("message",e=>{if(e.origin!==o)return})', ["Message listener"]),
+    ('p.postMessage(d,"*")', ["postMessage to any site"]),
+    ('location.href=e', ["Page address set from a variable"]),
+    ('location.href="/home"', []),
+    ('this.location=e;n.location=e', []),
+    ('window.location=e', ["Page address set from a variable"]),
+    ('t.bypassSecurityTrustHtml(e)', ["Angular sanitizer bypass"]),
+    ('eval(e);medieval(e);x.eval(e)', ["Code run from a string"]),
+])
+def test_review_notes(js, kinds):
+    assert [n["type"] for n in hunterx.analyse_deep(js)["review"]] == kinds
+
+
+def test_analyze_output(tmp_path, capsys):
+    secret = "a8F3kq92LmZx01Pv"
+    (tmp_path / "main.js").write_text(
+        f'n.e(417);axios.put("/u/1",{{role:e}});x={{apiKey:"{secret}"}};d.innerHTML=t+"{secret}";r="ROLE_SYSTEM_ADMIN_WRITE";'
+        'sessionStorage.setItem("access_token",e)')
+    assert hunterx.main(["-f", str(tmp_path / "main.js"), "--analyze"]) == 0
+    out = capsys.readouterr().out
+    assert all(x in out for x in ("PUT     /u/1   [role]", "ROLE_SYSTEM_ADMIN_WRITE", "sessionStorage: access_token", "runtime*.js"))
+    assert secret not in out
+    (tmp_path / "runtime.js").write_text('r.u=e=>(76===e?"common":e)+"."+{76:"aa11",417:"bb22"}[e]+".js"')
+    (tmp_path / "common.aa11.js").write_text("1")
+    hunterx.main(["-f", str(tmp_path), "--analyze"])
+    out = capsys.readouterr().out.partition("not scanned yet (1)")[2]
+    assert "417.bb22.js" in out and "common" not in out
+
+
+def test_analyze_hostile_input_is_fast():
+    import time
+    start = time.monotonic()
+    for js in ('fetch("/a",{' * 20000, '.post("/a",{' * 20000, 'url:"/a",data:{' * 20000, 'a.PATH,"get")' * 20000,
+               '{1:"a",' * 20000, "a.innerHTML=" * 20000, ".postMessage(" * 20000, '"a":"b",' * 30000):
+        hunterx.analyse_deep(js)
+    assert time.monotonic() - start < 20

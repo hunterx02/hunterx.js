@@ -5,6 +5,7 @@ Only test targets you are authorised to test.
 """
 import argparse
 import base64
+import bisect
 import json
 import math
 import os
@@ -22,7 +23,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 MAX_BYTES = 15 * 1024 * 1024
 REDIRECTS = {301, 302, 303, 307, 308}
 RETRY = {429, 502, 503, 504}
@@ -207,7 +208,7 @@ def classify(raw: str) -> str | None:
     return value if FILE_ROUTE.fullmatch(value) or API_ROUTE.fullmatch(value) else None
 
 
-def analyse(text: str) -> dict:
+def extract(text: str) -> dict:
     line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
 
     def line(pos: int) -> int:
@@ -282,7 +283,8 @@ def analyse(text: str) -> dict:
     for m in QUERY_PIECE.finditer(text):
         params.setdefault(m.group(1), line(m.start()))
     for m in PARAM_CALL.finditer(text):
-        params.setdefault(m.group(1), line(m.start()))
+        if m.group(1) != "module.exports":
+            params.setdefault(m.group(1), line(m.start()))
     for m in PARAM_VAR.finditer(text):
         call = re.compile(r"""(?<![\w$.])%s\.(?:getAll|get|set|append|has|delete)\(\s*["'`]([\w.\[\]-]{1,60})["'`]"""
                           % re.escape(m.group(1)))
@@ -308,6 +310,118 @@ def analyse(text: str) -> dict:
         "params": [{"value": v, "line": n} for v, n in params.items()],
         "secrets": [{"type": k, "value": v, "line": n} for v, (k, n) in secrets.items()],
     }
+
+
+# --- deeper analysis (--analyze) ------------------------------------------------
+METHODS = "get|post|put|patch|delete"
+HTTP_CALL = re.compile(r"""(?:\.(%s)|\b(fetch))\(\s*(?:[\w$][\w$.]{0,80}\s*\+\s*){0,3}(["'`])((?:\$\{[^{}\n]{0,200}\}|[^"'`\\\s]){0,300})\3""" % METHODS)
+XHR_OPEN = re.compile(r"""\.open\(\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]\s*,\s*(?:[\w$][\w$.]{0,80}\s*\+\s*){0,3}(["'`])([^"'`\\\s]{1,300})\2""", re.I)
+URL_KEY = re.compile(r"""\burl\s*:\s*(?:[\w$][\w$.]{0,80}\s*\+\s*){0,3}(["'`])((?:\$\{[^{}\n]{0,200}\}|[^"'`\\\s]){1,300})\1""")
+METHOD_KEY = re.compile(r"""\b(?:method|type)\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]""", re.I)
+OPENAPI_CALL = re.compile(r"""([\w$]+)\.PATH,\s*["'](\w+)["']\)""")  # ng-openapi-gen
+SINKS = {
+    "HTML written from a variable": r"""\.(?:inner|outer)HTML\s*\+?=(?!=)\s*(?!["'`][^"'`]{0,300}["'`]\s*[;,)}])""",
+    "insertAdjacentHTML": r"\.insertAdjacentHTML\(",
+    "document.write": r"\bdocument\.write(?:ln)?\(",
+    "React raw HTML": r"\bdangerouslySetInnerHTML\s*:",
+    "Angular sanitizer bypass": r"\.bypassSecurityTrust\w+\(",
+    "iframe srcdoc": r"\.srcdoc\s*=(?!=)",
+    "Code run from a string": r"(?<![\w$.])eval\(|\bnew Function\(",
+    "Message listener": r"""\baddEventListener\(\s*["'`]message["'`]|\.onmessage\s*=(?!=)""",
+    "postMessage to any site": r"""\.postMessage\([^;]{0,200}?,\s*["'`]\*["'`]""",
+    "Page address set from a variable": r"""(?:(?<![\w$."'`])location|\b(?:window|document|self|top|parent)\.location|\blocation\.href)(?:\.href)?\s*=(?!=)\s*(?!["'`])[\w$(]|\blocation\.(?:assign|replace)\(\s*(?!["'`])""",
+}
+SINKS = {name: re.compile(rx) for name, rx in SINKS.items()}
+ROLE = re.compile(r"""["'`](ROLE_[A-Z][A-Z0-9_]+|[A-Z][A-Z0-9_]*_ADMIN(?:_[A-Z]+)*|(?:SUPER_?)?ADMIN(?:_[A-Z]+)*|(?:super|site|org|system)[_-]?admin)["'`]""")
+STORAGE = re.compile(r"""\b(local|session)Storage\.(set|get)Item\(\s*["'`]([\w.:@-]{1,80})["'`]""")
+CHUNK_ID = re.compile(r"(?<![\w$.])[\w$]{1,3}\.e\((\d{1,6})\)")
+CHUNK_MAP = re.compile(r"""\{((?:["']?[\w-]+["']?:["'][\w.-]+["'],?){1,2000})\}\[\w+\]\s*\+\s*["']([\w.-]*\.js)["']""")
+CHUNK_NAME = re.compile(r"""\b(\d{1,6})\s*===?\s*\w+\s*\?\s*["']([\w-]+)["']""")
+
+
+def analyse_deep(text: str) -> dict:
+    """What each request does, and the places worth reading by hand."""
+    starts = [m.end() for m in re.finditer("\n", text)]
+
+    def where(pos: int) -> dict:
+        n = bisect.bisect_right(starts, pos)
+        return {"line": n + 1, "column": pos - (starts[n - 1] if n else 0) + 1}
+
+    api, budget = {}, 5 * len(text) + 100_000
+
+    def keys_at(pos: int) -> tuple[list[str], int]:
+        nonlocal budget
+        if budget <= 0:
+            return [], pos
+        keys, stop = object_keys(text, pos)
+        budget -= stop - pos
+        return [name for name, _ in keys], stop
+
+    def add(method: str, raw: str, pos: int, names: list[str]) -> None:
+        path = classify(raw)
+        if not path and re.match(r"[\w-]+/", raw) and not MIME.fullmatch(raw):
+            path = (classify("/" + raw) or "")[1:]
+        if path:
+            entry = api.setdefault((method.upper(), path), {"method": method.upper(), "path": path, "params": [], **where(pos)})
+            query = [n for n, _ in parse_qsl(path.partition("?")[2], keep_blank_values=True)]
+            entry["params"] += [n for n in dict.fromkeys(query + names) if n not in entry["params"] and n != "{var}"]
+
+    for m in HTTP_CALL.finditer(text):
+        raw, stop = join_pieces(text, m.group(4), m.end())
+        method, names = m.group(1) or "get", []
+        if after := re.compile(r"\s*,\s*(?=\{)").match(text, stop):
+            keys, end = keys_at(after.end())
+            options = text[after.end():end]
+            if m.group(2):
+                found = METHOD_KEY.search(options)
+                method = found.group(1) if found else "get"
+            if m.group(1) in ("post", "put", "patch"):
+                names = keys
+            elif inner := re.search(r"\bparams\s*:\s*(?=\{)|JSON\.stringify\(\s*(?=\{)", options):
+                names = keys_at(after.end() + inner.end())[0]
+            elif m.group(1) == "get" and not GET_CONFIG & set(keys):
+                names = keys
+        add(method, raw, m.start(), names)
+    for m in XHR_OPEN.finditer(text):
+        add(m.group(1), join_pieces(text, m.group(3), m.end())[0], m.start(), [])
+    for m in URL_KEY.finditer(text):
+        raw, stop = join_pieces(text, m.group(2), m.end())
+        near = text[stop:stop + 250]
+        found = METHOD_KEY.search(near) or METHOD_KEY.search(text[max(0, m.start() - 60):m.start()])
+        data = re.search(r"\b(?:data|params)\s*:\s*(?:JSON\.stringify\(\s*)?(?=\{)", near)
+        add(found.group(1) if found else "get", raw, m.start(), keys_at(stop + data.end())[0] if data else [])
+    path_of: dict[str, list[tuple[int, str]]] = {}
+    for m in re.finditer(r"""([\w$]+)\.PATH\s*=\s*["']([^"']{1,300})["']""", text):
+        path_of.setdefault(m.group(1), []).append((m.start(), m.group(2)))
+    for m in OPENAPI_CALL.finditer(text):
+        path = next((p for at, p in path_of.get(m.group(1), []) if at > m.end()), None)  # set after the function
+        if path:
+            call = text[m.end():m.end() + 3000].partition(".request(")[0]
+            names = [x.group(1) for x in re.finditer(r"""\.query\(\s*["']([^"']+)["']""", call)]
+            add(m.group(2), path, m.start(), names + (["(body)"] if ".body(" in call else []))
+
+    notes = []
+    for kind, rx in SINKS.items():
+        for m in rx.finditer(text):
+            label = kind
+            if kind == "Message listener" and ".origin" not in text[m.start():m.start() + 600]:
+                label += " (no origin check seen nearby)"
+            snippet = " ".join(text[max(0, m.start() - 60):m.end() + 80].split())
+            notes.append({"type": label, "value": snippet, **where(m.start())})
+    roles = {}
+    for m in ROLE.finditer(text):
+        roles.setdefault(m.group(1), {"value": m.group(1), **where(m.start())})
+    storage = {}
+    for m in STORAGE.finditer(text):
+        storage.setdefault(f"{m.group(1)}Storage: {m.group(3)}", {"value": f"{m.group(1)}Storage: {m.group(3)}", **where(m.start())})
+    files = []
+    for m in CHUNK_MAP.finditer(text):
+        names = dict(CHUNK_NAME.findall(text[max(0, m.start() - 3000):m.start()]))
+        for key, digest in re.findall(r"""["']?([\w-]+)["']?:["']([\w.-]+)["']""", m.group(1)):
+            files.append(f"{names.get(key, key)}.{digest}{m.group(2)}")
+    return {"api": sorted(api.values(), key=lambda e: (e["path"], e["method"])), "review": notes,
+            "roles": list(roles.values()), "storage": list(storage.values()),
+            "chunk_ids": sorted({int(x) for x in CHUNK_ID.findall(text)}), "chunk_files": list(dict.fromkeys(files))}
 
 
 # --- network ------------------------------------------------------------------
@@ -441,7 +555,7 @@ class Scripts(HTMLParser):
             self.inline.append(data)
 
 
-def scan_url(client: Client, url: str, source_maps: bool) -> list[dict]:
+def scan_url(client: Client, url: str, source_maps: bool, analyse=extract) -> list[dict]:
     final, text = client.get(url)
     if re.match(r"\s*<(?:!doctype|html)", text, re.I):
         note(f"{final} returned an HTML page, not JavaScript (login or error page?)")
@@ -468,7 +582,7 @@ def scan_url(client: Client, url: str, source_maps: bool) -> list[dict]:
     return results
 
 
-def page_scripts(client: Client, page: str, extra_hosts: set[str]) -> tuple[list[str], list[dict]]:
+def page_scripts(client: Client, page: str, extra_hosts: set[str], analyse=extract) -> tuple[list[str], list[dict]]:
     final, html = client.get(page)
     parser = Scripts()
     parser.feed(html)
@@ -503,20 +617,66 @@ def printable(value) -> str:
 def render_one(r: dict, show_secrets: bool) -> str:
     if "error" in r:
         return f"\n[!] {printable(r['source'])}\n    {printable(r['error'])}"
-    if not (r["endpoints"] or r["params"] or r["secrets"]):
+    deep = r.get("analysis")
+    if not (r["endpoints"] or r["params"] or r["secrets"] or deep and any(deep.values())):
         return ""
     out = [f"\n[+] {printable(r['source'])}"]
+    known = {e["path"] for e in deep["api"]} if deep else set()
     for key in ("secrets", "endpoints", "params"):
-        if r[key]:
-            out.append(f"  {key} ({len(r[key])})")
-        for item in r[key]:
+        items = [i for i in r[key] if key != "endpoints" or i["value"] not in known]
+        if items:
+            out.append(f"  {'other endpoints' if key == 'endpoints' and known else key} ({len(items)})")
+        for item in items:
             value = item["value"]
             if not show_secrets:  # an endpoint can contain a secret too, e.g. /cb?token=...
                 for secret in r["secrets"]:
                     value = value.replace(secret["value"], mask(secret["value"]))
             kind = f"[{item['type']}] " if key == "secrets" else ""
             out.append(f"    {item['line']:>6}  {printable(kind + value)}")
-    return "\n".join(out)
+    text = "\n".join(out + (render_deep(deep) if deep else []))
+    if not show_secrets:
+        for secret in r["secrets"]:
+            text = text.replace(printable(secret["value"]), mask(printable(secret["value"])))
+    return text
+
+
+def render_deep(deep: dict) -> list[str]:
+    out = []
+    if deep["api"]:
+        out.append(f"  requests ({len(deep['api'])})")
+        for e in deep["api"]:
+            names = f"   [{', '.join(e['params'])}]" if e["params"] else ""
+            out.append(f"    {e['method']:<6}  {printable(e['path'] + names)}")
+    if deep["review"]:
+        out.append(f"  worth reading by hand, not confirmed bugs ({len(deep['review'])})")
+        groups: dict[str, list[dict]] = {}
+        for n in deep["review"]:
+            groups.setdefault(n["type"], []).append(n)
+        for kind, items in groups.items():
+            out.append(f"    {kind} ({len(items)})")
+            out += [f"      {n['line']}:{n['column']}  {printable(n['value'])}" for n in items[:5]]
+            if len(items) > 5:
+                out.append(f"      ... {len(items) - 5} more, all of them in -o results.json")
+    for key, title in (("roles", "roles"), ("storage", "browser storage")):
+        if deep[key]:
+            out.append(f"  {title} ({len(deep[key])})")
+            out += [f"    {printable(i['value'])}" for i in deep[key]]
+    return out
+
+
+def missing_files(results: list[dict]) -> str:
+    """JS files that the scanned code loads later and that were not scanned."""
+    deep = [r["analysis"] for r in results if "analysis" in r]
+    files = dict.fromkeys(f for d in deep for f in d["chunk_files"])
+    seen = " ".join(r["source"] for r in results)
+    left = [f for f in files if f not in seen]
+    if left:
+        return f"\n[i] Loaded later by the site, not scanned yet ({len(left)}):\n" + "\n".join(f"    {printable(f)}" for f in left)
+    ids = sorted({i for d in deep for i in d["chunk_ids"]})
+    if ids and not files:
+        return (f"\n[i] The site loads {len(ids)} more files later (chunk {', '.join(map(str, ids))}). "
+                "Scan its runtime*.js file too, to get their names.")
+    return ""
 
 
 def summary(results: list[dict]) -> str:
@@ -568,6 +728,8 @@ def main(argv=None) -> int:
     p.add_argument("--delay", type=float, default=0, help="seconds between requests, for programs with a rate limit")
     p.add_argument("--timeout", type=positive, default=15)
     p.add_argument("--allow-host", action="append", default=[], help="also scan scripts on this host (with -p)")
+    p.add_argument("-a", "--analyze", action="store_true",
+                   help="also show request methods, risky code, roles, storage and files not scanned yet")
     p.add_argument("--source-maps", action="store_true", help="also read source maps on the same origin")
     p.add_argument("--show-secrets", action="store_true", help="print secrets in full instead of masked")
     p.add_argument("-k", "--insecure", action="store_true", help="do not verify TLS certificates")
@@ -575,6 +737,10 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
 
     urls, results, started = list(a.url), [], time.monotonic()
+
+    def analyse(text: str) -> dict:
+        found = extract(text)
+        return {**found, "analysis": analyse_deep(text)} if a.analyze else found
 
     def add(batch):  # print each result as soon as it is ready
         results.extend(batch)
@@ -599,7 +765,7 @@ def main(argv=None) -> int:
     client = Client(dict(a.header), a.timeout, max(a.delay, 0), a.insecure, urls + pages)
     for page in pages:
         try:
-            found, inline = page_scripts(client, page, set(a.allow_host))
+            found, inline = page_scripts(client, page, set(a.allow_host), analyse)
             urls += found
             add(inline)
         except Exception as e:
@@ -616,7 +782,7 @@ def main(argv=None) -> int:
 
     def job(url):
         try:
-            return scan_url(client, url, a.source_maps)
+            return scan_url(client, url, a.source_maps, analyse)
         except Exception as e:
             return [{"source": url, "error": describe(e)}]
 
@@ -629,6 +795,8 @@ def main(argv=None) -> int:
         note("stopped, keeping what was found so far")
     pool.shutdown(wait=False, cancel_futures=True)
 
+    if a.analyze and (text := missing_files(results)):
+        print(text)
     print(summary(results) + f" | {time.monotonic() - started:.1f}s")
     if a.output:
         as_json = a.output.lower().endswith(".json")

@@ -13,6 +13,7 @@ python3 hunterx.py -file list.txt -out output.txt          # and save (.json als
 
 python3 hunterx.py -p https://target.com/ --source-maps    # every script a page loads
 python3 hunterx.py -f ./downloaded-js/                     # local files, no requests
+python3 hunterx.py -f app.js --analyze                     # what the code does, see below
 python3 hunterx.py -url URL -H "Cookie: session=..."       # logged in
 ```
 
@@ -32,6 +33,17 @@ Run `python3 hunterx.py -h` for all options.
 - Stays on the page's own host unless you add `--allow-host`
 - Your headers and cookies only go to the sites you name with `-url`, `-file` or `-p`, not to CDNs or redirect targets
 - Secrets are masked in the terminal. Files saved with `-o` contain them in full.
+
+### `--analyze`
+
+Adds, for each file:
+
+- Requests with their method and parameters (`PUT /users/{id} [role]`)
+- Code worth reading by hand: HTML written from variables, sanitizer bypasses, `eval`, message listeners, redirects
+- Role names and browser storage keys
+- JS files the site loads later that you have not scanned yet
+
+These are places to look, not confirmed vulnerabilities.
 
 ## Limits
 

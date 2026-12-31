@@ -41,10 +41,6 @@ Tests: `python -m pytest`
 
 Only use it on targets you are authorised to test.
 
-## Credits
-
-The idea was inspired by [Rac-Js](https://github.com/0xRacco0n/Rac-Js) by Abdelrahman Ahmed. The code here was written independently.
-
 ## License
 
 [MIT](LICENSE)
